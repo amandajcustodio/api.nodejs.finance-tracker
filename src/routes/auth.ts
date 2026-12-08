@@ -1,20 +1,37 @@
 import { eq, sql } from 'drizzle-orm';
 import { Hono } from 'hono';
 import { z } from 'zod';
-import { dummyHash, verifyPassword } from '../auth/password.js';
+import { dummyHash, passwordProblems, verifyPassword } from '../auth/password.js';
 import { endSession, rotateSession, startSession } from '../auth/session.js';
 import { db } from '../db/client.js';
 import { users } from '../db/schema.js';
 import { requireAuth } from '../http/middleware.js';
 import { body, type AppEnv } from '../http/types.js';
-import { HttpError, unauthorized } from '../lib/errors.js';
+import { name } from '../http/validation.js';
+import { badRequest, HttpError, unauthorized } from '../lib/errors.js';
 import { toUser } from '../lib/mappers.js';
+import { createUserWithDefaults } from '../services/user-signup.js';
 
 const MAX_ATTEMPTS = 5;
 const LOCK_MS = 15 * 60 * 1000;
 const INVALID = 'E-mail ou senha inválidos.';
 
 export const authRoutes = new Hono<AppEnv>()
+  .post('/register', async (c) => {
+    const input = await body(
+      c,
+      z.strictObject({
+        name: name(120),
+        email: z.string().trim().max(254).pipe(z.email('e-mail inválido')),
+        password: z.string().max(128),
+      }),
+    );
+    const problem = passwordProblems(input.password);
+    if (problem) throw badRequest(problem);
+    const user = await createUserWithDefaults(input);
+    await startSession(c, user.id);
+    return c.json(toUser(user), 201);
+  })
   .post('/login', async (c) => {
     const input = await body(
       c,
