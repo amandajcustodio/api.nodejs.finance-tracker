@@ -2,7 +2,7 @@ import { and, eq } from 'drizzle-orm';
 import { Hono } from 'hono';
 import { z } from 'zod';
 import { db } from '../db/client.js';
-import { banco, cartao, integracaoPluggy } from '../db/schema.js';
+import { banks, creditCards, pluggyIntegrations } from '../db/schema.js';
 import { body, type AppEnv } from '../http/types.js';
 import { uuid } from '../http/validation.js';
 import { encrypt } from '../lib/crypto.js';
@@ -15,19 +15,22 @@ import { pluggyClientFor, syncUser } from '../services/pluggy-sync.js';
 
 const pluggyId = z.string().trim().min(8).max(64).regex(/^[A-Za-z0-9-]+$/, 'formato inválido');
 
-export const integracaoRoutes = new Hono<AppEnv>()
+export const integrationRoutes = new Hono<AppEnv>()
   /** Estado da integração — nunca devolve o client secret. */
   .get('/pluggy', async (c) => {
-    const [cfg] = await db().select().from(integracaoPluggy).where(eq(integracaoPluggy.usuario_id, c.get('userId')));
+    const [cfg] = await db()
+      .select()
+      .from(pluggyIntegrations)
+      .where(eq(pluggyIntegrations.user_id, c.get('userId')));
     return c.json(
       cfg
         ? {
             configured: true,
             client_id: cfg.client_id,
             item_ids: cfg.item_ids,
-            consent_expires_at: cfg.consentimento_expira_em?.toISOString() ?? null,
-            last_sync_at: cfg.ultima_sincronizacao?.toISOString() ?? null,
-            last_error: cfg.ultimo_erro,
+            consent_expires_at: cfg.consent_expires_at?.toISOString() ?? null,
+            last_sync_at: cfg.last_sync_at?.toISOString() ?? null,
+            last_error: cfg.last_error,
           }
         : { configured: false },
     );
@@ -42,44 +45,44 @@ export const integracaoRoutes = new Hono<AppEnv>()
         item_ids: z.array(pluggyId).min(1).max(5),
       }),
     );
-    const [current] = await db().select().from(integracaoPluggy).where(eq(integracaoPluggy.usuario_id, userId));
+    const [current] = await db().select().from(pluggyIntegrations).where(eq(pluggyIntegrations.user_id, userId));
     if (!current && !input.client_secret) throw badRequest('Informe o Client Secret.');
 
-    let secretCifrado = current?.client_secret_cifrado;
+    let encryptedSecret = current?.client_secret_encrypted;
     if (input.client_secret) {
       await new PluggyClient(input.client_id, input.client_secret).check(); // valida antes de salvar
-      secretCifrado = encrypt(input.client_secret);
+      encryptedSecret = encrypt(input.client_secret);
     }
     const values = {
-      usuario_id: userId,
+      user_id: userId,
       client_id: input.client_id,
-      client_secret_cifrado: secretCifrado!,
+      client_secret_encrypted: encryptedSecret!,
       item_ids: [...new Set(input.item_ids)],
-      ultimo_erro: null,
+      last_error: null,
       updated_at: new Date(),
     };
     await db()
-      .insert(integracaoPluggy)
+      .insert(pluggyIntegrations)
       .values(values)
-      .onConflictDoUpdate({ target: integracaoPluggy.usuario_id, set: values });
+      .onConflictDoUpdate({ target: pluggyIntegrations.user_id, set: values });
     return c.body(null, 204);
   })
   .delete('/pluggy', async (c) => {
     const userId = c.get('userId');
-    await db().delete(integracaoPluggy).where(eq(integracaoPluggy.usuario_id, userId));
-    await db().update(banco).set({ pluggy_account_id: null }).where(eq(banco.usuario_id, userId));
-    await db().update(cartao).set({ pluggy_account_id: null }).where(eq(cartao.usuario_id, userId));
+    await db().delete(pluggyIntegrations).where(eq(pluggyIntegrations.user_id, userId));
+    await db().update(banks).set({ pluggy_account_id: null }).where(eq(banks.user_id, userId));
+    await db().update(creditCards).set({ pluggy_account_id: null }).where(eq(creditCards.user_id, userId));
     return c.body(null, 204);
   })
-  /** Contas disponíveis no Pluggy + a que Banco/Cartão cada uma está vinculada. */
-  .get('/pluggy/contas', async (c) => {
+  /** Contas disponíveis no Pluggy + a que banco/cartão cada uma está vinculada. */
+  .get('/pluggy/accounts', async (c) => {
     const userId = c.get('userId');
     const found = await pluggyClientFor(userId);
     if (!found) throw notFound('Integração Pluggy');
     const accounts: PluggyAccount[] = [];
     for (const itemId of found.cfg.item_ids) accounts.push(...(await found.client.getAccounts(itemId)));
-    const banks = await db().select().from(banco).where(eq(banco.usuario_id, userId));
-    const cards = await db().select().from(cartao).where(eq(cartao.usuario_id, userId));
+    const bankRows = await db().select().from(banks).where(eq(banks.user_id, userId));
+    const cardRows = await db().select().from(creditCards).where(eq(creditCards.user_id, userId));
     return c.json(
       accounts.map((a) => ({
         id: a.id,
@@ -89,12 +92,12 @@ export const integracaoRoutes = new Hono<AppEnv>()
         number: a.number ?? null,
         balance: a.balance,
         linked_id:
-          (a.type === 'CREDIT' ? cards : banks).find((x) => x.pluggy_account_id === a.id)?.id ?? null,
+          (a.type === 'CREDIT' ? cardRows : bankRows).find((x) => x.pluggy_account_id === a.id)?.id ?? null,
       })),
     );
   })
-  /** Vincula uma conta Pluggy a um Banco/Cartão existente, cria um novo, ou desvincula. */
-  .put('/pluggy/contas/:accountId', async (c) => {
+  /** Vincula uma conta Pluggy a um banco/cartão existente, cria um novo, ou desvincula. */
+  .put('/pluggy/accounts/:accountId', async (c) => {
     const userId = c.get('userId');
     const accountId = pluggyId.parse(c.req.param('accountId'));
     const input = await body(
@@ -111,17 +114,17 @@ export const integracaoRoutes = new Hono<AppEnv>()
 
     if (input.type === 'bank') {
       await db()
-        .update(banco)
+        .update(banks)
         .set({ pluggy_account_id: null })
-        .where(and(eq(banco.usuario_id, userId), eq(banco.pluggy_account_id, accountId)));
+        .where(and(eq(banks.user_id, userId), eq(banks.pluggy_account_id, accountId)));
       if (input.create) {
         const [row] = await db()
-          .insert(banco)
+          .insert(banks)
           .values({
-            usuario_id: userId,
-            nome: (account.marketingName || account.name).slice(0, 120),
-            saldo_inicial: money(account.balance),
-            saldo_atual: money(account.balance),
+            user_id: userId,
+            name: (account.marketingName || account.name).slice(0, 120),
+            initial_balance: money(account.balance),
+            current_balance: money(account.balance),
             pluggy_account_id: accountId,
           })
           .returning();
@@ -130,9 +133,9 @@ export const integracaoRoutes = new Hono<AppEnv>()
       if (input.target_id) {
         await ownedBank(db(), userId, input.target_id);
         const [row] = await db()
-          .update(banco)
+          .update(banks)
           .set({ pluggy_account_id: accountId, updated_at: new Date() })
-          .where(eq(banco.id, input.target_id))
+          .where(eq(banks.id, input.target_id))
           .returning();
         return c.json(toBank(row));
       }
@@ -140,18 +143,18 @@ export const integracaoRoutes = new Hono<AppEnv>()
     }
 
     await db()
-      .update(cartao)
+      .update(creditCards)
       .set({ pluggy_account_id: null })
-      .where(and(eq(cartao.usuario_id, userId), eq(cartao.pluggy_account_id, accountId)));
+      .where(and(eq(creditCards.user_id, userId), eq(creditCards.pluggy_account_id, accountId)));
     if (input.create) {
-      const final = account.number?.replace(/\D/g, '').slice(-4);
+      const digits = account.number?.replace(/\D/g, '').slice(-4);
       const [row] = await db()
-        .insert(cartao)
+        .insert(creditCards)
         .values({
-          usuario_id: userId,
-          nome: (account.marketingName || account.name).slice(0, 80),
-          final: final && final.length === 4 ? final : null,
-          limite: account.creditData?.creditLimit ? money(account.creditData.creditLimit) : null,
+          user_id: userId,
+          nickname: (account.marketingName || account.name).slice(0, 80),
+          last_digits: digits && digits.length === 4 ? digits : null,
+          credit_limit: account.creditData?.creditLimit ? money(account.creditData.creditLimit) : null,
           pluggy_account_id: accountId,
         })
         .returning();
@@ -160,14 +163,14 @@ export const integracaoRoutes = new Hono<AppEnv>()
     if (input.target_id) {
       await ownedCard(db(), userId, input.target_id);
       const [row] = await db()
-        .update(cartao)
+        .update(creditCards)
         .set({ pluggy_account_id: accountId, updated_at: new Date() })
-        .where(eq(cartao.id, input.target_id))
+        .where(eq(creditCards.id, input.target_id))
         .returning();
       return c.json(toCard(row));
     }
     return c.body(null, 204);
   })
-  .post('/pluggy/sincronizar', async (c) => {
+  .post('/pluggy/sync', async (c) => {
     return c.json(await syncUser(c.get('userId')));
   });

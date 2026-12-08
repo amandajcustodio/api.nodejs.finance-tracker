@@ -1,11 +1,11 @@
 {
-  "id": "6bf2b6e0-b5ca-445e-ab6f-bef97b4a2e1c",
+  "id": "367f510e-ec1a-44f2-8936-1dc3c0aa72eb",
   "prevId": "00000000-0000-0000-0000-000000000000",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
-    "public.banco": {
-      "name": "banco",
+    "public.bank_transactions": {
+      "name": "bank_transactions",
       "schema": "",
       "columns": {
         "id": {
@@ -15,34 +15,217 @@
           "notNull": true,
           "default": "gen_random_uuid()"
         },
-        "usuario_id": {
-          "name": "usuario_id",
+        "bank_id": {
+          "name": "bank_id",
           "type": "uuid",
           "primaryKey": false,
           "notNull": true
         },
-        "nome": {
-          "name": "nome",
+        "expense_installment_id": {
+          "name": "expense_installment_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "income_installment_id": {
+          "name": "income_installment_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "type": {
+          "name": "type",
+          "type": "transaction_type",
+          "typeSchema": "public",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "amount": {
+          "name": "amount",
+          "type": "numeric(14, 2)",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "transaction_date": {
+          "name": "transaction_date",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "description": {
+          "name": "description",
+          "type": "varchar(300)",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "source": {
+          "name": "source",
+          "type": "transaction_source",
+          "typeSchema": "public",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'manual'"
+        },
+        "external_id": {
+          "name": "external_id",
+          "type": "varchar(64)",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
+        "updated_at": {
+          "name": "updated_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        }
+      },
+      "indexes": {
+        "bank_transactions_bank_date_idx": {
+          "name": "bank_transactions_bank_date_idx",
+          "columns": [
+            {
+              "expression": "bank_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "transaction_date",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "bank_transactions_external_uq": {
+          "name": "bank_transactions_external_uq",
+          "columns": [
+            {
+              "expression": "bank_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "external_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": true,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "bank_transactions_bank_id_banks_id_fk": {
+          "name": "bank_transactions_bank_id_banks_id_fk",
+          "tableFrom": "bank_transactions",
+          "tableTo": "banks",
+          "columnsFrom": [
+            "bank_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        },
+        "bank_transactions_expense_installment_id_expense_installments_id_fk": {
+          "name": "bank_transactions_expense_installment_id_expense_installments_id_fk",
+          "tableFrom": "bank_transactions",
+          "tableTo": "expense_installments",
+          "columnsFrom": [
+            "expense_installment_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "set null",
+          "onUpdate": "no action"
+        },
+        "bank_transactions_income_installment_id_income_installments_id_fk": {
+          "name": "bank_transactions_income_installment_id_income_installments_id_fk",
+          "tableFrom": "bank_transactions",
+          "tableTo": "income_installments",
+          "columnsFrom": [
+            "income_installment_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "set null",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {
+        "bank_transactions_amount_ck": {
+          "name": "bank_transactions_amount_ck",
+          "value": "\"bank_transactions\".\"amount\" > 0"
+        },
+        "bank_transactions_single_installment_ck": {
+          "name": "bank_transactions_single_installment_ck",
+          "value": "\"bank_transactions\".\"expense_installment_id\" is null or \"bank_transactions\".\"income_installment_id\" is null"
+        }
+      },
+      "isRLSEnabled": false
+    },
+    "public.banks": {
+      "name": "banks",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "uuid",
+          "primaryKey": true,
+          "notNull": true,
+          "default": "gen_random_uuid()"
+        },
+        "user_id": {
+          "name": "user_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "name": {
+          "name": "name",
           "type": "varchar(120)",
           "primaryKey": false,
           "notNull": true
         },
-        "saldo_inicial": {
-          "name": "saldo_inicial",
+        "initial_balance": {
+          "name": "initial_balance",
           "type": "numeric(14, 2)",
           "primaryKey": false,
           "notNull": true,
           "default": "'0'"
         },
-        "saldo_atual": {
-          "name": "saldo_atual",
+        "current_balance": {
+          "name": "current_balance",
           "type": "numeric(14, 2)",
           "primaryKey": false,
           "notNull": true,
           "default": "'0'"
         },
-        "ativo": {
-          "name": "ativo",
+        "active": {
+          "name": "active",
           "type": "boolean",
           "primaryKey": false,
           "notNull": true,
@@ -70,11 +253,11 @@
         }
       },
       "indexes": {
-        "banco_usuario_idx": {
-          "name": "banco_usuario_idx",
+        "banks_user_idx": {
+          "name": "banks_user_idx",
           "columns": [
             {
-              "expression": "usuario_id",
+              "expression": "user_id",
               "isExpression": false,
               "asc": true,
               "nulls": "last"
@@ -85,11 +268,11 @@
           "method": "btree",
           "with": {}
         },
-        "banco_pluggy_uq": {
-          "name": "banco_pluggy_uq",
+        "banks_pluggy_uq": {
+          "name": "banks_pluggy_uq",
           "columns": [
             {
-              "expression": "usuario_id",
+              "expression": "user_id",
               "isExpression": false,
               "asc": true,
               "nulls": "last"
@@ -108,12 +291,12 @@
         }
       },
       "foreignKeys": {
-        "banco_usuario_id_usuario_id_fk": {
-          "name": "banco_usuario_id_usuario_id_fk",
-          "tableFrom": "banco",
-          "tableTo": "usuario",
+        "banks_user_id_users_id_fk": {
+          "name": "banks_user_id_users_id_fk",
+          "tableFrom": "banks",
+          "tableTo": "users",
           "columnsFrom": [
-            "usuario_id"
+            "user_id"
           ],
           "columnsTo": [
             "id"
@@ -128,8 +311,8 @@
       "checkConstraints": {},
       "isRLSEnabled": false
     },
-    "public.cartao": {
-      "name": "cartao",
+    "public.categories": {
+      "name": "categories",
       "schema": "",
       "columns": {
         "id": {
@@ -139,193 +322,27 @@
           "notNull": true,
           "default": "gen_random_uuid()"
         },
-        "usuario_id": {
-          "name": "usuario_id",
+        "user_id": {
+          "name": "user_id",
           "type": "uuid",
           "primaryKey": false,
           "notNull": true
         },
-        "banco_id": {
-          "name": "banco_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "nome": {
-          "name": "nome",
+        "name": {
+          "name": "name",
           "type": "varchar(80)",
           "primaryKey": false,
           "notNull": true
         },
-        "final": {
-          "name": "final",
-          "type": "varchar(4)",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "limite": {
-          "name": "limite",
-          "type": "numeric(14, 2)",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "dia_fechamento": {
-          "name": "dia_fechamento",
-          "type": "smallint",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "dia_vencimento": {
-          "name": "dia_vencimento",
-          "type": "smallint",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "ativo": {
-          "name": "ativo",
-          "type": "boolean",
-          "primaryKey": false,
-          "notNull": true,
-          "default": true
-        },
-        "pluggy_account_id": {
-          "name": "pluggy_account_id",
-          "type": "varchar(64)",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "created_at": {
-          "name": "created_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        },
-        "updated_at": {
-          "name": "updated_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        }
-      },
-      "indexes": {
-        "cartao_usuario_idx": {
-          "name": "cartao_usuario_idx",
-          "columns": [
-            {
-              "expression": "usuario_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "cartao_pluggy_uq": {
-          "name": "cartao_pluggy_uq",
-          "columns": [
-            {
-              "expression": "usuario_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "pluggy_account_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": true,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        }
-      },
-      "foreignKeys": {
-        "cartao_usuario_id_usuario_id_fk": {
-          "name": "cartao_usuario_id_usuario_id_fk",
-          "tableFrom": "cartao",
-          "tableTo": "usuario",
-          "columnsFrom": [
-            "usuario_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
-        },
-        "cartao_banco_id_banco_id_fk": {
-          "name": "cartao_banco_id_banco_id_fk",
-          "tableFrom": "cartao",
-          "tableTo": "banco",
-          "columnsFrom": [
-            "banco_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "set null",
-          "onUpdate": "no action"
-        }
-      },
-      "compositePrimaryKeys": {},
-      "uniqueConstraints": {},
-      "policies": {},
-      "checkConstraints": {
-        "cartao_dia_fechamento_ck": {
-          "name": "cartao_dia_fechamento_ck",
-          "value": "\"cartao\".\"dia_fechamento\" between 1 and 31"
-        },
-        "cartao_dia_vencimento_ck": {
-          "name": "cartao_dia_vencimento_ck",
-          "value": "\"cartao\".\"dia_vencimento\" between 1 and 31"
-        },
-        "cartao_final_ck": {
-          "name": "cartao_final_ck",
-          "value": "\"cartao\".\"final\" ~ '^[0-9]{4}$'"
-        }
-      },
-      "isRLSEnabled": false
-    },
-    "public.categoria": {
-      "name": "categoria",
-      "schema": "",
-      "columns": {
-        "id": {
-          "name": "id",
-          "type": "uuid",
-          "primaryKey": true,
-          "notNull": true,
-          "default": "gen_random_uuid()"
-        },
-        "usuario_id": {
-          "name": "usuario_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "nome": {
-          "name": "nome",
-          "type": "varchar(80)",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "tipo": {
-          "name": "tipo",
-          "type": "categoria_tipo",
+        "type": {
+          "name": "type",
+          "type": "category_type",
           "typeSchema": "public",
           "primaryKey": false,
           "notNull": true
         },
-        "ativo": {
-          "name": "ativo",
+        "active": {
+          "name": "active",
           "type": "boolean",
           "primaryKey": false,
           "notNull": true,
@@ -347,23 +364,23 @@
         }
       },
       "indexes": {
-        "categoria_nome_uq": {
-          "name": "categoria_nome_uq",
+        "categories_name_uq": {
+          "name": "categories_name_uq",
           "columns": [
             {
-              "expression": "usuario_id",
+              "expression": "user_id",
               "isExpression": false,
               "asc": true,
               "nulls": "last"
             },
             {
-              "expression": "lower(\"nome\")",
+              "expression": "lower(\"name\")",
               "asc": true,
               "isExpression": true,
               "nulls": "last"
             },
             {
-              "expression": "tipo",
+              "expression": "type",
               "isExpression": false,
               "asc": true,
               "nulls": "last"
@@ -376,12 +393,12 @@
         }
       },
       "foreignKeys": {
-        "categoria_usuario_id_usuario_id_fk": {
-          "name": "categoria_usuario_id_usuario_id_fk",
-          "tableFrom": "categoria",
-          "tableTo": "usuario",
+        "categories_user_id_users_id_fk": {
+          "name": "categories_user_id_users_id_fk",
+          "tableFrom": "categories",
+          "tableTo": "users",
           "columnsFrom": [
-            "usuario_id"
+            "user_id"
           ],
           "columnsTo": [
             "id"
@@ -396,8 +413,8 @@
       "checkConstraints": {},
       "isRLSEnabled": false
     },
-    "public.despesa": {
-      "name": "despesa",
+    "public.credit_cards": {
+      "name": "credit_cards",
       "schema": "",
       "columns": {
         "id": {
@@ -407,72 +424,57 @@
           "notNull": true,
           "default": "gen_random_uuid()"
         },
-        "usuario_id": {
-          "name": "usuario_id",
+        "user_id": {
+          "name": "user_id",
           "type": "uuid",
           "primaryKey": false,
           "notNull": true
         },
-        "categoria_id": {
-          "name": "categoria_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "cartao_id": {
-          "name": "cartao_id",
+        "bank_id": {
+          "name": "bank_id",
           "type": "uuid",
           "primaryKey": false,
           "notNull": false
         },
-        "nome": {
-          "name": "nome",
-          "type": "varchar(140)",
+        "nickname": {
+          "name": "nickname",
+          "type": "varchar(80)",
           "primaryKey": false,
           "notNull": true
         },
-        "tipo": {
-          "name": "tipo",
-          "type": "lancamento_tipo",
-          "typeSchema": "public",
+        "last_digits": {
+          "name": "last_digits",
+          "type": "varchar(4)",
           "primaryKey": false,
-          "notNull": true
+          "notNull": false
         },
-        "valor_total": {
-          "name": "valor_total",
+        "credit_limit": {
+          "name": "credit_limit",
           "type": "numeric(14, 2)",
           "primaryKey": false,
-          "notNull": true
+          "notNull": false
         },
-        "qtd_parcelas": {
-          "name": "qtd_parcelas",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": true,
-          "default": 1
-        },
-        "periodicidade": {
-          "name": "periodicidade",
-          "type": "periodicidade",
-          "typeSchema": "public",
+        "closing_day": {
+          "name": "closing_day",
+          "type": "smallint",
           "primaryKey": false,
           "notNull": false
         },
-        "observacoes": {
-          "name": "observacoes",
-          "type": "text",
+        "due_day": {
+          "name": "due_day",
+          "type": "smallint",
           "primaryKey": false,
           "notNull": false
         },
-        "ativa": {
-          "name": "ativa",
+        "active": {
+          "name": "active",
           "type": "boolean",
           "primaryKey": false,
           "notNull": true,
           "default": true
         },
-        "id_externo": {
-          "name": "id_externo",
+        "pluggy_account_id": {
+          "name": "pluggy_account_id",
           "type": "varchar(64)",
           "primaryKey": false,
           "notNull": false
@@ -493,11 +495,11 @@
         }
       },
       "indexes": {
-        "despesa_usuario_idx": {
-          "name": "despesa_usuario_idx",
+        "credit_cards_user_idx": {
+          "name": "credit_cards_user_idx",
           "columns": [
             {
-              "expression": "usuario_id",
+              "expression": "user_id",
               "isExpression": false,
               "asc": true,
               "nulls": "last"
@@ -508,17 +510,17 @@
           "method": "btree",
           "with": {}
         },
-        "despesa_externo_uq": {
-          "name": "despesa_externo_uq",
+        "credit_cards_pluggy_uq": {
+          "name": "credit_cards_pluggy_uq",
           "columns": [
             {
-              "expression": "usuario_id",
+              "expression": "user_id",
               "isExpression": false,
               "asc": true,
               "nulls": "last"
             },
             {
-              "expression": "id_externo",
+              "expression": "pluggy_account_id",
               "isExpression": false,
               "asc": true,
               "nulls": "last"
@@ -531,12 +533,12 @@
         }
       },
       "foreignKeys": {
-        "despesa_usuario_id_usuario_id_fk": {
-          "name": "despesa_usuario_id_usuario_id_fk",
-          "tableFrom": "despesa",
-          "tableTo": "usuario",
+        "credit_cards_user_id_users_id_fk": {
+          "name": "credit_cards_user_id_users_id_fk",
+          "tableFrom": "credit_cards",
+          "tableTo": "users",
           "columnsFrom": [
-            "usuario_id"
+            "user_id"
           ],
           "columnsTo": [
             "id"
@@ -544,25 +546,12 @@
           "onDelete": "cascade",
           "onUpdate": "no action"
         },
-        "despesa_categoria_id_categoria_id_fk": {
-          "name": "despesa_categoria_id_categoria_id_fk",
-          "tableFrom": "despesa",
-          "tableTo": "categoria",
+        "credit_cards_bank_id_banks_id_fk": {
+          "name": "credit_cards_bank_id_banks_id_fk",
+          "tableFrom": "credit_cards",
+          "tableTo": "banks",
           "columnsFrom": [
-            "categoria_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "restrict",
-          "onUpdate": "no action"
-        },
-        "despesa_cartao_id_cartao_id_fk": {
-          "name": "despesa_cartao_id_cartao_id_fk",
-          "tableFrom": "despesa",
-          "tableTo": "cartao",
-          "columnsFrom": [
-            "cartao_id"
+            "bank_id"
           ],
           "columnsTo": [
             "id"
@@ -575,19 +564,23 @@
       "uniqueConstraints": {},
       "policies": {},
       "checkConstraints": {
-        "despesa_valor_ck": {
-          "name": "despesa_valor_ck",
-          "value": "\"despesa\".\"valor_total\" > 0"
+        "credit_cards_closing_day_ck": {
+          "name": "credit_cards_closing_day_ck",
+          "value": "\"credit_cards\".\"closing_day\" between 1 and 31"
         },
-        "despesa_qtd_ck": {
-          "name": "despesa_qtd_ck",
-          "value": "\"despesa\".\"qtd_parcelas\" between 1 and 480"
+        "credit_cards_due_day_ck": {
+          "name": "credit_cards_due_day_ck",
+          "value": "\"credit_cards\".\"due_day\" between 1 and 31"
+        },
+        "credit_cards_last_digits_ck": {
+          "name": "credit_cards_last_digits_ck",
+          "value": "\"credit_cards\".\"last_digits\" ~ '^[0-9]{4}$'"
         }
       },
       "isRLSEnabled": false
     },
-    "public.despesa_parcela": {
-      "name": "despesa_parcela",
+    "public.expense_installments": {
+      "name": "expense_installments",
       "schema": "",
       "columns": {
         "id": {
@@ -597,49 +590,49 @@
           "notNull": true,
           "default": "gen_random_uuid()"
         },
-        "despesa_id": {
-          "name": "despesa_id",
+        "expense_id": {
+          "name": "expense_id",
           "type": "uuid",
           "primaryKey": false,
           "notNull": true
         },
-        "banco_id": {
-          "name": "banco_id",
+        "bank_id": {
+          "name": "bank_id",
           "type": "uuid",
           "primaryKey": false,
           "notNull": false
         },
-        "numero_parcela": {
-          "name": "numero_parcela",
+        "installment_number": {
+          "name": "installment_number",
           "type": "integer",
           "primaryKey": false,
           "notNull": true
         },
-        "valor": {
-          "name": "valor",
+        "amount": {
+          "name": "amount",
           "type": "numeric(14, 2)",
           "primaryKey": false,
           "notNull": true
         },
-        "data_vencimento": {
-          "name": "data_vencimento",
+        "due_date": {
+          "name": "due_date",
           "type": "date",
           "primaryKey": false,
           "notNull": true
         },
-        "data_pagamento": {
-          "name": "data_pagamento",
+        "payment_date": {
+          "name": "payment_date",
           "type": "date",
           "primaryKey": false,
           "notNull": false
         },
         "status": {
           "name": "status",
-          "type": "despesa_parcela_status",
+          "type": "expense_installment_status",
           "typeSchema": "public",
           "primaryKey": false,
           "notNull": true,
-          "default": "'PENDENTE'"
+          "default": "'pending'"
         },
         "created_at": {
           "name": "created_at",
@@ -657,17 +650,17 @@
         }
       },
       "indexes": {
-        "despesa_parcela_numero_uq": {
-          "name": "despesa_parcela_numero_uq",
+        "expense_installments_number_uq": {
+          "name": "expense_installments_number_uq",
           "columns": [
             {
-              "expression": "despesa_id",
+              "expression": "expense_id",
               "isExpression": false,
               "asc": true,
               "nulls": "last"
             },
             {
-              "expression": "numero_parcela",
+              "expression": "installment_number",
               "isExpression": false,
               "asc": true,
               "nulls": "last"
@@ -678,8 +671,8 @@
           "method": "btree",
           "with": {}
         },
-        "despesa_parcela_venc_idx": {
-          "name": "despesa_parcela_venc_idx",
+        "expense_installments_due_idx": {
+          "name": "expense_installments_due_idx",
           "columns": [
             {
               "expression": "status",
@@ -688,7 +681,7 @@
               "nulls": "last"
             },
             {
-              "expression": "data_vencimento",
+              "expression": "due_date",
               "isExpression": false,
               "asc": true,
               "nulls": "last"
@@ -701,12 +694,12 @@
         }
       },
       "foreignKeys": {
-        "despesa_parcela_despesa_id_despesa_id_fk": {
-          "name": "despesa_parcela_despesa_id_despesa_id_fk",
-          "tableFrom": "despesa_parcela",
-          "tableTo": "despesa",
+        "expense_installments_expense_id_expenses_id_fk": {
+          "name": "expense_installments_expense_id_expenses_id_fk",
+          "tableFrom": "expense_installments",
+          "tableTo": "expenses",
           "columnsFrom": [
-            "despesa_id"
+            "expense_id"
           ],
           "columnsTo": [
             "id"
@@ -714,12 +707,12 @@
           "onDelete": "cascade",
           "onUpdate": "no action"
         },
-        "despesa_parcela_banco_id_banco_id_fk": {
-          "name": "despesa_parcela_banco_id_banco_id_fk",
-          "tableFrom": "despesa_parcela",
-          "tableTo": "banco",
+        "expense_installments_bank_id_banks_id_fk": {
+          "name": "expense_installments_bank_id_banks_id_fk",
+          "tableFrom": "expense_installments",
+          "tableTo": "banks",
           "columnsFrom": [
-            "banco_id"
+            "bank_id"
           ],
           "columnsTo": [
             "id"
@@ -732,15 +725,15 @@
       "uniqueConstraints": {},
       "policies": {},
       "checkConstraints": {
-        "despesa_parcela_valor_ck": {
-          "name": "despesa_parcela_valor_ck",
-          "value": "\"despesa_parcela\".\"valor\" >= 0"
+        "expense_installments_amount_ck": {
+          "name": "expense_installments_amount_ck",
+          "value": "\"expense_installments\".\"amount\" >= 0"
         }
       },
       "isRLSEnabled": false
     },
-    "public.dispositivo_push": {
-      "name": "dispositivo_push",
+    "public.expenses": {
+      "name": "expenses",
       "schema": "",
       "columns": {
         "id": {
@@ -750,15 +743,609 @@
           "notNull": true,
           "default": "gen_random_uuid()"
         },
-        "usuario_id": {
-          "name": "usuario_id",
+        "user_id": {
+          "name": "user_id",
           "type": "uuid",
           "primaryKey": false,
           "notNull": true
         },
-        "plataforma": {
-          "name": "plataforma",
-          "type": "push_plataforma",
+        "category_id": {
+          "name": "category_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "credit_card_id": {
+          "name": "credit_card_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "name": {
+          "name": "name",
+          "type": "varchar(140)",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "type": {
+          "name": "type",
+          "type": "entry_type",
+          "typeSchema": "public",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "total_amount": {
+          "name": "total_amount",
+          "type": "numeric(14, 2)",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "installment_count": {
+          "name": "installment_count",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 1
+        },
+        "frequency": {
+          "name": "frequency",
+          "type": "frequency",
+          "typeSchema": "public",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "notes": {
+          "name": "notes",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "active": {
+          "name": "active",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true,
+          "default": true
+        },
+        "external_id": {
+          "name": "external_id",
+          "type": "varchar(64)",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
+        "updated_at": {
+          "name": "updated_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        }
+      },
+      "indexes": {
+        "expenses_user_idx": {
+          "name": "expenses_user_idx",
+          "columns": [
+            {
+              "expression": "user_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "expenses_external_uq": {
+          "name": "expenses_external_uq",
+          "columns": [
+            {
+              "expression": "user_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "external_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": true,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "expenses_user_id_users_id_fk": {
+          "name": "expenses_user_id_users_id_fk",
+          "tableFrom": "expenses",
+          "tableTo": "users",
+          "columnsFrom": [
+            "user_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        },
+        "expenses_category_id_categories_id_fk": {
+          "name": "expenses_category_id_categories_id_fk",
+          "tableFrom": "expenses",
+          "tableTo": "categories",
+          "columnsFrom": [
+            "category_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "restrict",
+          "onUpdate": "no action"
+        },
+        "expenses_credit_card_id_credit_cards_id_fk": {
+          "name": "expenses_credit_card_id_credit_cards_id_fk",
+          "tableFrom": "expenses",
+          "tableTo": "credit_cards",
+          "columnsFrom": [
+            "credit_card_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "set null",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {
+        "expenses_amount_ck": {
+          "name": "expenses_amount_ck",
+          "value": "\"expenses\".\"total_amount\" > 0"
+        },
+        "expenses_count_ck": {
+          "name": "expenses_count_ck",
+          "value": "\"expenses\".\"installment_count\" between 1 and 480"
+        }
+      },
+      "isRLSEnabled": false
+    },
+    "public.income_installments": {
+      "name": "income_installments",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "uuid",
+          "primaryKey": true,
+          "notNull": true,
+          "default": "gen_random_uuid()"
+        },
+        "income_id": {
+          "name": "income_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "bank_id": {
+          "name": "bank_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "installment_number": {
+          "name": "installment_number",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "amount": {
+          "name": "amount",
+          "type": "numeric(14, 2)",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "due_date": {
+          "name": "due_date",
+          "type": "date",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "payment_date": {
+          "name": "payment_date",
+          "type": "date",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "status": {
+          "name": "status",
+          "type": "income_installment_status",
+          "typeSchema": "public",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'pending'"
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
+        "updated_at": {
+          "name": "updated_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        }
+      },
+      "indexes": {
+        "income_installments_number_uq": {
+          "name": "income_installments_number_uq",
+          "columns": [
+            {
+              "expression": "income_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "installment_number",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": true,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "income_installments_due_idx": {
+          "name": "income_installments_due_idx",
+          "columns": [
+            {
+              "expression": "status",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "due_date",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "income_installments_income_id_incomes_id_fk": {
+          "name": "income_installments_income_id_incomes_id_fk",
+          "tableFrom": "income_installments",
+          "tableTo": "incomes",
+          "columnsFrom": [
+            "income_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        },
+        "income_installments_bank_id_banks_id_fk": {
+          "name": "income_installments_bank_id_banks_id_fk",
+          "tableFrom": "income_installments",
+          "tableTo": "banks",
+          "columnsFrom": [
+            "bank_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "set null",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {
+        "income_installments_amount_ck": {
+          "name": "income_installments_amount_ck",
+          "value": "\"income_installments\".\"amount\" >= 0"
+        }
+      },
+      "isRLSEnabled": false
+    },
+    "public.incomes": {
+      "name": "incomes",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "uuid",
+          "primaryKey": true,
+          "notNull": true,
+          "default": "gen_random_uuid()"
+        },
+        "user_id": {
+          "name": "user_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "category_id": {
+          "name": "category_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "name": {
+          "name": "name",
+          "type": "varchar(140)",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "type": {
+          "name": "type",
+          "type": "entry_type",
+          "typeSchema": "public",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "total_amount": {
+          "name": "total_amount",
+          "type": "numeric(14, 2)",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "installment_count": {
+          "name": "installment_count",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 1
+        },
+        "frequency": {
+          "name": "frequency",
+          "type": "frequency",
+          "typeSchema": "public",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "notes": {
+          "name": "notes",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "active": {
+          "name": "active",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true,
+          "default": true
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
+        "updated_at": {
+          "name": "updated_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        }
+      },
+      "indexes": {
+        "incomes_user_idx": {
+          "name": "incomes_user_idx",
+          "columns": [
+            {
+              "expression": "user_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "incomes_user_id_users_id_fk": {
+          "name": "incomes_user_id_users_id_fk",
+          "tableFrom": "incomes",
+          "tableTo": "users",
+          "columnsFrom": [
+            "user_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        },
+        "incomes_category_id_categories_id_fk": {
+          "name": "incomes_category_id_categories_id_fk",
+          "tableFrom": "incomes",
+          "tableTo": "categories",
+          "columnsFrom": [
+            "category_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "restrict",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {
+        "incomes_amount_ck": {
+          "name": "incomes_amount_ck",
+          "value": "\"incomes\".\"total_amount\" > 0"
+        },
+        "incomes_count_ck": {
+          "name": "incomes_count_ck",
+          "value": "\"incomes\".\"installment_count\" between 1 and 480"
+        }
+      },
+      "isRLSEnabled": false
+    },
+    "public.pluggy_integrations": {
+      "name": "pluggy_integrations",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "uuid",
+          "primaryKey": true,
+          "notNull": true,
+          "default": "gen_random_uuid()"
+        },
+        "user_id": {
+          "name": "user_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "client_id": {
+          "name": "client_id",
+          "type": "varchar(100)",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "client_secret_encrypted": {
+          "name": "client_secret_encrypted",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "item_ids": {
+          "name": "item_ids",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'[]'::jsonb"
+        },
+        "consent_expires_at": {
+          "name": "consent_expires_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "last_sync_at": {
+          "name": "last_sync_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "last_error": {
+          "name": "last_error",
+          "type": "varchar(300)",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
+        "updated_at": {
+          "name": "updated_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        }
+      },
+      "indexes": {
+        "pluggy_integrations_user_uq": {
+          "name": "pluggy_integrations_user_uq",
+          "columns": [
+            {
+              "expression": "user_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": true,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "pluggy_integrations_user_id_users_id_fk": {
+          "name": "pluggy_integrations_user_id_users_id_fk",
+          "tableFrom": "pluggy_integrations",
+          "tableTo": "users",
+          "columnsFrom": [
+            "user_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
+    "public.push_devices": {
+      "name": "push_devices",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "uuid",
+          "primaryKey": true,
+          "notNull": true,
+          "default": "gen_random_uuid()"
+        },
+        "user_id": {
+          "name": "user_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "platform": {
+          "name": "platform",
+          "type": "push_platform",
           "typeSchema": "public",
           "primaryKey": false,
           "notNull": true
@@ -769,8 +1356,8 @@
           "primaryKey": false,
           "notNull": true
         },
-        "assinatura": {
-          "name": "assinatura",
+        "subscription": {
+          "name": "subscription",
           "type": "jsonb",
           "primaryKey": false,
           "notNull": false
@@ -784,8 +1371,8 @@
         }
       },
       "indexes": {
-        "dispositivo_token_uq": {
-          "name": "dispositivo_token_uq",
+        "push_devices_token_uq": {
+          "name": "push_devices_token_uq",
           "columns": [
             {
               "expression": "token",
@@ -799,11 +1386,11 @@
           "method": "btree",
           "with": {}
         },
-        "dispositivo_usuario_idx": {
-          "name": "dispositivo_usuario_idx",
+        "push_devices_user_idx": {
+          "name": "push_devices_user_idx",
           "columns": [
             {
-              "expression": "usuario_id",
+              "expression": "user_id",
               "isExpression": false,
               "asc": true,
               "nulls": "last"
@@ -816,12 +1403,12 @@
         }
       },
       "foreignKeys": {
-        "dispositivo_push_usuario_id_usuario_id_fk": {
-          "name": "dispositivo_push_usuario_id_usuario_id_fk",
-          "tableFrom": "dispositivo_push",
-          "tableTo": "usuario",
+        "push_devices_user_id_users_id_fk": {
+          "name": "push_devices_user_id_users_id_fk",
+          "tableFrom": "push_devices",
+          "tableTo": "users",
           "columnsFrom": [
-            "usuario_id"
+            "user_id"
           ],
           "columnsTo": [
             "id"
@@ -836,8 +1423,8 @@
       "checkConstraints": {},
       "isRLSEnabled": false
     },
-    "public.integracao_pluggy": {
-      "name": "integracao_pluggy",
+    "public.sent_notifications": {
+      "name": "sent_notifications",
       "schema": "",
       "columns": {
         "id": {
@@ -847,304 +1434,14 @@
           "notNull": true,
           "default": "gen_random_uuid()"
         },
-        "usuario_id": {
-          "name": "usuario_id",
+        "user_id": {
+          "name": "user_id",
           "type": "uuid",
           "primaryKey": false,
           "notNull": true
         },
-        "client_id": {
-          "name": "client_id",
-          "type": "varchar(100)",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "client_secret_cifrado": {
-          "name": "client_secret_cifrado",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "item_ids": {
-          "name": "item_ids",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "'[]'::jsonb"
-        },
-        "consentimento_expira_em": {
-          "name": "consentimento_expira_em",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "ultima_sincronizacao": {
-          "name": "ultima_sincronizacao",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "ultimo_erro": {
-          "name": "ultimo_erro",
-          "type": "varchar(300)",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "created_at": {
-          "name": "created_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        },
-        "updated_at": {
-          "name": "updated_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        }
-      },
-      "indexes": {
-        "integracao_pluggy_usuario_uq": {
-          "name": "integracao_pluggy_usuario_uq",
-          "columns": [
-            {
-              "expression": "usuario_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": true,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        }
-      },
-      "foreignKeys": {
-        "integracao_pluggy_usuario_id_usuario_id_fk": {
-          "name": "integracao_pluggy_usuario_id_usuario_id_fk",
-          "tableFrom": "integracao_pluggy",
-          "tableTo": "usuario",
-          "columnsFrom": [
-            "usuario_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
-        }
-      },
-      "compositePrimaryKeys": {},
-      "uniqueConstraints": {},
-      "policies": {},
-      "checkConstraints": {},
-      "isRLSEnabled": false
-    },
-    "public.movimentacao_bancaria": {
-      "name": "movimentacao_bancaria",
-      "schema": "",
-      "columns": {
-        "id": {
-          "name": "id",
-          "type": "uuid",
-          "primaryKey": true,
-          "notNull": true,
-          "default": "gen_random_uuid()"
-        },
-        "banco_id": {
-          "name": "banco_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "despesa_parcela_id": {
-          "name": "despesa_parcela_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "receita_parcela_id": {
-          "name": "receita_parcela_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "tipo": {
-          "name": "tipo",
-          "type": "movimentacao_tipo",
-          "typeSchema": "public",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "valor": {
-          "name": "valor",
-          "type": "numeric(14, 2)",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "data_movimentacao": {
-          "name": "data_movimentacao",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "descricao": {
-          "name": "descricao",
-          "type": "varchar(300)",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "origem": {
-          "name": "origem",
-          "type": "movimentacao_origem",
-          "typeSchema": "public",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "'MANUAL'"
-        },
-        "id_externo": {
-          "name": "id_externo",
-          "type": "varchar(64)",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "created_at": {
-          "name": "created_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        },
-        "updated_at": {
-          "name": "updated_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        }
-      },
-      "indexes": {
-        "mov_banco_data_idx": {
-          "name": "mov_banco_data_idx",
-          "columns": [
-            {
-              "expression": "banco_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "data_movimentacao",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "mov_externo_uq": {
-          "name": "mov_externo_uq",
-          "columns": [
-            {
-              "expression": "banco_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "id_externo",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": true,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        }
-      },
-      "foreignKeys": {
-        "movimentacao_bancaria_banco_id_banco_id_fk": {
-          "name": "movimentacao_bancaria_banco_id_banco_id_fk",
-          "tableFrom": "movimentacao_bancaria",
-          "tableTo": "banco",
-          "columnsFrom": [
-            "banco_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
-        },
-        "movimentacao_bancaria_despesa_parcela_id_despesa_parcela_id_fk": {
-          "name": "movimentacao_bancaria_despesa_parcela_id_despesa_parcela_id_fk",
-          "tableFrom": "movimentacao_bancaria",
-          "tableTo": "despesa_parcela",
-          "columnsFrom": [
-            "despesa_parcela_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "set null",
-          "onUpdate": "no action"
-        },
-        "movimentacao_bancaria_receita_parcela_id_receita_parcela_id_fk": {
-          "name": "movimentacao_bancaria_receita_parcela_id_receita_parcela_id_fk",
-          "tableFrom": "movimentacao_bancaria",
-          "tableTo": "receita_parcela",
-          "columnsFrom": [
-            "receita_parcela_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "set null",
-          "onUpdate": "no action"
-        }
-      },
-      "compositePrimaryKeys": {},
-      "uniqueConstraints": {},
-      "policies": {},
-      "checkConstraints": {
-        "mov_valor_ck": {
-          "name": "mov_valor_ck",
-          "value": "\"movimentacao_bancaria\".\"valor\" > 0"
-        },
-        "mov_uma_parcela_ck": {
-          "name": "mov_uma_parcela_ck",
-          "value": "\"movimentacao_bancaria\".\"despesa_parcela_id\" is null or \"movimentacao_bancaria\".\"receita_parcela_id\" is null"
-        }
-      },
-      "isRLSEnabled": false
-    },
-    "public.notificacao_enviada": {
-      "name": "notificacao_enviada",
-      "schema": "",
-      "columns": {
-        "id": {
-          "name": "id",
-          "type": "uuid",
-          "primaryKey": true,
-          "notNull": true,
-          "default": "gen_random_uuid()"
-        },
-        "usuario_id": {
-          "name": "usuario_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "chave": {
-          "name": "chave",
+        "key": {
+          "name": "key",
           "type": "varchar(120)",
           "primaryKey": false,
           "notNull": true
@@ -1158,17 +1455,17 @@
         }
       },
       "indexes": {
-        "notificacao_chave_uq": {
-          "name": "notificacao_chave_uq",
+        "sent_notifications_key_uq": {
+          "name": "sent_notifications_key_uq",
           "columns": [
             {
-              "expression": "usuario_id",
+              "expression": "user_id",
               "isExpression": false,
               "asc": true,
               "nulls": "last"
             },
             {
-              "expression": "chave",
+              "expression": "key",
               "isExpression": false,
               "asc": true,
               "nulls": "last"
@@ -1181,12 +1478,12 @@
         }
       },
       "foreignKeys": {
-        "notificacao_enviada_usuario_id_usuario_id_fk": {
-          "name": "notificacao_enviada_usuario_id_usuario_id_fk",
-          "tableFrom": "notificacao_enviada",
-          "tableTo": "usuario",
+        "sent_notifications_user_id_users_id_fk": {
+          "name": "sent_notifications_user_id_users_id_fk",
+          "tableFrom": "sent_notifications",
+          "tableTo": "users",
           "columnsFrom": [
-            "usuario_id"
+            "user_id"
           ],
           "columnsTo": [
             "id"
@@ -1201,8 +1498,8 @@
       "checkConstraints": {},
       "isRLSEnabled": false
     },
-    "public.receita": {
-      "name": "receita",
+    "public.sessions": {
+      "name": "sessions",
       "schema": "",
       "columns": {
         "id": {
@@ -1212,305 +1509,8 @@
           "notNull": true,
           "default": "gen_random_uuid()"
         },
-        "usuario_id": {
-          "name": "usuario_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "categoria_id": {
-          "name": "categoria_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "nome": {
-          "name": "nome",
-          "type": "varchar(140)",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "tipo": {
-          "name": "tipo",
-          "type": "lancamento_tipo",
-          "typeSchema": "public",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "valor_total": {
-          "name": "valor_total",
-          "type": "numeric(14, 2)",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "qtd_parcelas": {
-          "name": "qtd_parcelas",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": true,
-          "default": 1
-        },
-        "periodicidade": {
-          "name": "periodicidade",
-          "type": "periodicidade",
-          "typeSchema": "public",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "observacoes": {
-          "name": "observacoes",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "ativa": {
-          "name": "ativa",
-          "type": "boolean",
-          "primaryKey": false,
-          "notNull": true,
-          "default": true
-        },
-        "created_at": {
-          "name": "created_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        },
-        "updated_at": {
-          "name": "updated_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        }
-      },
-      "indexes": {
-        "receita_usuario_idx": {
-          "name": "receita_usuario_idx",
-          "columns": [
-            {
-              "expression": "usuario_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        }
-      },
-      "foreignKeys": {
-        "receita_usuario_id_usuario_id_fk": {
-          "name": "receita_usuario_id_usuario_id_fk",
-          "tableFrom": "receita",
-          "tableTo": "usuario",
-          "columnsFrom": [
-            "usuario_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
-        },
-        "receita_categoria_id_categoria_id_fk": {
-          "name": "receita_categoria_id_categoria_id_fk",
-          "tableFrom": "receita",
-          "tableTo": "categoria",
-          "columnsFrom": [
-            "categoria_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "restrict",
-          "onUpdate": "no action"
-        }
-      },
-      "compositePrimaryKeys": {},
-      "uniqueConstraints": {},
-      "policies": {},
-      "checkConstraints": {
-        "receita_valor_ck": {
-          "name": "receita_valor_ck",
-          "value": "\"receita\".\"valor_total\" > 0"
-        },
-        "receita_qtd_ck": {
-          "name": "receita_qtd_ck",
-          "value": "\"receita\".\"qtd_parcelas\" between 1 and 480"
-        }
-      },
-      "isRLSEnabled": false
-    },
-    "public.receita_parcela": {
-      "name": "receita_parcela",
-      "schema": "",
-      "columns": {
-        "id": {
-          "name": "id",
-          "type": "uuid",
-          "primaryKey": true,
-          "notNull": true,
-          "default": "gen_random_uuid()"
-        },
-        "receita_id": {
-          "name": "receita_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "banco_id": {
-          "name": "banco_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "numero_parcela": {
-          "name": "numero_parcela",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "valor": {
-          "name": "valor",
-          "type": "numeric(14, 2)",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "data_vencimento": {
-          "name": "data_vencimento",
-          "type": "date",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "data_pagamento": {
-          "name": "data_pagamento",
-          "type": "date",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "status": {
-          "name": "status",
-          "type": "receita_parcela_status",
-          "typeSchema": "public",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "'PENDENTE'"
-        },
-        "created_at": {
-          "name": "created_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        },
-        "updated_at": {
-          "name": "updated_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        }
-      },
-      "indexes": {
-        "receita_parcela_numero_uq": {
-          "name": "receita_parcela_numero_uq",
-          "columns": [
-            {
-              "expression": "receita_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "numero_parcela",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": true,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "receita_parcela_venc_idx": {
-          "name": "receita_parcela_venc_idx",
-          "columns": [
-            {
-              "expression": "status",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "data_vencimento",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        }
-      },
-      "foreignKeys": {
-        "receita_parcela_receita_id_receita_id_fk": {
-          "name": "receita_parcela_receita_id_receita_id_fk",
-          "tableFrom": "receita_parcela",
-          "tableTo": "receita",
-          "columnsFrom": [
-            "receita_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
-        },
-        "receita_parcela_banco_id_banco_id_fk": {
-          "name": "receita_parcela_banco_id_banco_id_fk",
-          "tableFrom": "receita_parcela",
-          "tableTo": "banco",
-          "columnsFrom": [
-            "banco_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "set null",
-          "onUpdate": "no action"
-        }
-      },
-      "compositePrimaryKeys": {},
-      "uniqueConstraints": {},
-      "policies": {},
-      "checkConstraints": {
-        "receita_parcela_valor_ck": {
-          "name": "receita_parcela_valor_ck",
-          "value": "\"receita_parcela\".\"valor\" >= 0"
-        }
-      },
-      "isRLSEnabled": false
-    },
-    "public.sessao": {
-      "name": "sessao",
-      "schema": "",
-      "columns": {
-        "id": {
-          "name": "id",
-          "type": "uuid",
-          "primaryKey": true,
-          "notNull": true,
-          "default": "gen_random_uuid()"
-        },
-        "usuario_id": {
-          "name": "usuario_id",
+        "user_id": {
+          "name": "user_id",
           "type": "uuid",
           "primaryKey": false,
           "notNull": true
@@ -1521,14 +1521,14 @@
           "primaryKey": false,
           "notNull": true
         },
-        "expira_em": {
-          "name": "expira_em",
+        "expires_at": {
+          "name": "expires_at",
           "type": "timestamp with time zone",
           "primaryKey": false,
           "notNull": true
         },
-        "revogada_em": {
-          "name": "revogada_em",
+        "revoked_at": {
+          "name": "revoked_at",
           "type": "timestamp with time zone",
           "primaryKey": false,
           "notNull": false
@@ -1548,8 +1548,8 @@
         }
       },
       "indexes": {
-        "sessao_token_uq": {
-          "name": "sessao_token_uq",
+        "sessions_token_uq": {
+          "name": "sessions_token_uq",
           "columns": [
             {
               "expression": "token_hash",
@@ -1563,11 +1563,11 @@
           "method": "btree",
           "with": {}
         },
-        "sessao_usuario_idx": {
-          "name": "sessao_usuario_idx",
+        "sessions_user_idx": {
+          "name": "sessions_user_idx",
           "columns": [
             {
-              "expression": "usuario_id",
+              "expression": "user_id",
               "isExpression": false,
               "asc": true,
               "nulls": "last"
@@ -1580,12 +1580,12 @@
         }
       },
       "foreignKeys": {
-        "sessao_usuario_id_usuario_id_fk": {
-          "name": "sessao_usuario_id_usuario_id_fk",
-          "tableFrom": "sessao",
-          "tableTo": "usuario",
+        "sessions_user_id_users_id_fk": {
+          "name": "sessions_user_id_users_id_fk",
+          "tableFrom": "sessions",
+          "tableTo": "users",
           "columnsFrom": [
-            "usuario_id"
+            "user_id"
           ],
           "columnsTo": [
             "id"
@@ -1600,8 +1600,8 @@
       "checkConstraints": {},
       "isRLSEnabled": false
     },
-    "public.usuario": {
-      "name": "usuario",
+    "public.users": {
+      "name": "users",
       "schema": "",
       "columns": {
         "id": {
@@ -1611,8 +1611,8 @@
           "notNull": true,
           "default": "gen_random_uuid()"
         },
-        "nome": {
-          "name": "nome",
+        "name": {
+          "name": "name",
           "type": "varchar(120)",
           "primaryKey": false,
           "notNull": true
@@ -1623,34 +1623,34 @@
           "primaryKey": false,
           "notNull": true
         },
-        "senha": {
-          "name": "senha",
+        "password_hash": {
+          "name": "password_hash",
           "type": "text",
           "primaryKey": false,
           "notNull": true
         },
-        "ativo": {
-          "name": "ativo",
+        "active": {
+          "name": "active",
           "type": "boolean",
           "primaryKey": false,
           "notNull": true,
           "default": true
         },
-        "excluido_em": {
-          "name": "excluido_em",
+        "deleted_at": {
+          "name": "deleted_at",
           "type": "timestamp with time zone",
           "primaryKey": false,
           "notNull": false
         },
-        "tentativas_falhas": {
-          "name": "tentativas_falhas",
+        "failed_attempts": {
+          "name": "failed_attempts",
           "type": "integer",
           "primaryKey": false,
           "notNull": true,
           "default": 0
         },
-        "bloqueado_ate": {
-          "name": "bloqueado_ate",
+        "locked_until": {
+          "name": "locked_until",
           "type": "timestamp with time zone",
           "primaryKey": false,
           "notNull": false
@@ -1671,8 +1671,8 @@
         }
       },
       "indexes": {
-        "usuario_email_uq": {
-          "name": "usuario_email_uq",
+        "users_email_uq": {
+          "name": "users_email_uq",
           "columns": [
             {
               "expression": "lower(\"email\")",
@@ -1696,74 +1696,74 @@
     }
   },
   "enums": {
-    "public.categoria_tipo": {
-      "name": "categoria_tipo",
+    "public.category_type": {
+      "name": "category_type",
       "schema": "public",
       "values": [
-        "RECEITA",
-        "DESPESA"
+        "income",
+        "expense"
       ]
     },
-    "public.despesa_parcela_status": {
-      "name": "despesa_parcela_status",
+    "public.entry_type": {
+      "name": "entry_type",
       "schema": "public",
       "values": [
-        "PENDENTE",
-        "PAGA",
-        "CANCELADA"
+        "one_time",
+        "installment",
+        "fixed"
       ]
     },
-    "public.lancamento_tipo": {
-      "name": "lancamento_tipo",
+    "public.expense_installment_status": {
+      "name": "expense_installment_status",
       "schema": "public",
       "values": [
-        "UNICA",
-        "PARCELADA",
-        "FIXA"
+        "pending",
+        "paid",
+        "canceled"
       ]
     },
-    "public.movimentacao_origem": {
-      "name": "movimentacao_origem",
+    "public.frequency": {
+      "name": "frequency",
       "schema": "public",
       "values": [
-        "MANUAL",
-        "PLUGGY"
+        "monthly",
+        "bimonthly",
+        "quarterly",
+        "semiannually",
+        "annually"
       ]
     },
-    "public.movimentacao_tipo": {
-      "name": "movimentacao_tipo",
+    "public.income_installment_status": {
+      "name": "income_installment_status",
       "schema": "public",
       "values": [
-        "ENTRADA",
-        "SAIDA"
+        "pending",
+        "received",
+        "canceled"
       ]
     },
-    "public.periodicidade": {
-      "name": "periodicidade",
+    "public.push_platform": {
+      "name": "push_platform",
       "schema": "public",
       "values": [
-        "MENSAL",
-        "BIMESTRAL",
-        "TRIMESTRAL",
-        "SEMESTRAL",
-        "ANUAL"
+        "web",
+        "android"
       ]
     },
-    "public.push_plataforma": {
-      "name": "push_plataforma",
+    "public.transaction_source": {
+      "name": "transaction_source",
       "schema": "public",
       "values": [
-        "WEB",
-        "ANDROID"
+        "manual",
+        "pluggy"
       ]
     },
-    "public.receita_parcela_status": {
-      "name": "receita_parcela_status",
+    "public.transaction_type": {
+      "name": "transaction_type",
       "schema": "public",
       "values": [
-        "PENDENTE",
-        "RECEBIDA",
-        "CANCELADA"
+        "income",
+        "expense"
       ]
     }
   },

@@ -2,7 +2,7 @@ import { and, eq } from 'drizzle-orm';
 import { Hono } from 'hono';
 import { z } from 'zod';
 import { db } from '../db/client.js';
-import { dispositivoPush } from '../db/schema.js';
+import { pushDevices } from '../db/schema.js';
 import { env } from '../env.js';
 import { body, type AppEnv } from '../http/types.js';
 import { sendToUser } from '../services/notifications.js';
@@ -15,7 +15,7 @@ const webSubscription = z.object({
 
 export const pushRoutes = new Hono<AppEnv>()
   .get('/config', (c) => c.json({ vapid_public_key: env().VAPID_PUBLIC_KEY ?? null }))
-  .post('/dispositivos', async (c) => {
+  .post('/devices', async (c) => {
     const userId = c.get('userId');
     const input = await body(
       c,
@@ -26,25 +26,25 @@ export const pushRoutes = new Hono<AppEnv>()
     );
     const values =
       input.platform === 'web'
-        ? { usuario_id: userId, plataforma: 'WEB' as const, token: input.subscription.endpoint, assinatura: input.subscription }
-        : { usuario_id: userId, plataforma: 'ANDROID' as const, token: input.token, assinatura: null };
+        ? { user_id: userId, platform: 'web' as const, token: input.subscription.endpoint, subscription: input.subscription }
+        : { user_id: userId, platform: 'android' as const, token: input.token, subscription: null };
     // Se o token já pertencia a outro usuário (aparelho compartilhado), passa a ser deste.
-    await db().insert(dispositivoPush).values(values).onConflictDoUpdate({ target: dispositivoPush.token, set: values });
+    await db().insert(pushDevices).values(values).onConflictDoUpdate({ target: pushDevices.token, set: values });
     return c.body(null, 204);
   })
-  .delete('/dispositivos', async (c) => {
+  .delete('/devices', async (c) => {
     const input = await body(c, z.strictObject({ token: z.string().min(1).max(4096) }));
     await db()
-      .delete(dispositivoPush)
-      .where(and(eq(dispositivoPush.usuario_id, c.get('userId')), eq(dispositivoPush.token, input.token)));
+      .delete(pushDevices)
+      .where(and(eq(pushDevices.user_id, c.get('userId')), eq(pushDevices.token, input.token)));
     return c.body(null, 204);
   })
-  .post('/teste', async (c) => {
+  .post('/test', async (c) => {
     const sent = await sendToUser(c.get('userId'), {
       title: 'FinanceFlow',
       body: 'Notificações ativadas com sucesso! 🎉',
       url: '/dashboard',
-      tag: 'teste',
+      tag: 'test',
     });
     return c.json({ sent });
   });

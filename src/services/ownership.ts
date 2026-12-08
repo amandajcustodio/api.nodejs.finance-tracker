@@ -4,61 +4,72 @@
  */
 import { and, eq } from 'drizzle-orm';
 import type { DbOrTx } from '../db/client.js';
-import { banco, cartao, categoria, despesa, despesaParcela, receita, receitaParcela } from '../db/schema.js';
+import {
+  banks,
+  categories,
+  creditCards,
+  expenseInstallments,
+  expenses,
+  incomeInstallments,
+  incomes,
+} from '../db/schema.js';
 import { badRequest, notFound } from '../lib/errors.js';
 
 export async function ownedBank(tx: DbOrTx, userId: string, id: string) {
-  const [row] = await tx.select().from(banco).where(and(eq(banco.id, id), eq(banco.usuario_id, userId)));
+  const [row] = await tx.select().from(banks).where(and(eq(banks.id, id), eq(banks.user_id, userId)));
   if (!row) throw notFound('Banco');
   return row;
 }
 
 export async function ownedCard(tx: DbOrTx, userId: string, id: string) {
-  const [row] = await tx.select().from(cartao).where(and(eq(cartao.id, id), eq(cartao.usuario_id, userId)));
+  const [row] = await tx
+    .select()
+    .from(creditCards)
+    .where(and(eq(creditCards.id, id), eq(creditCards.user_id, userId)));
   if (!row) throw notFound('Cartão');
   return row;
 }
 
-export async function ownedCategory(tx: DbOrTx, userId: string, id: string, tipo: 'RECEITA' | 'DESPESA') {
+export async function ownedCategory(tx: DbOrTx, userId: string, id: string, type: 'income' | 'expense') {
   const [row] = await tx
     .select()
-    .from(categoria)
-    .where(and(eq(categoria.id, id), eq(categoria.usuario_id, userId)));
+    .from(categories)
+    .where(and(eq(categories.id, id), eq(categories.user_id, userId)));
   if (!row) throw notFound('Categoria');
-  if (row.tipo !== tipo) throw badRequest('A categoria não é do tipo correto.');
+  if (row.type !== type) throw badRequest('A categoria não é do tipo correto.');
   return row;
 }
 
 export async function ownedExpense(tx: DbOrTx, userId: string, id: string) {
-  const [row] = await tx.select().from(despesa).where(and(eq(despesa.id, id), eq(despesa.usuario_id, userId)));
+  const [row] = await tx.select().from(expenses).where(and(eq(expenses.id, id), eq(expenses.user_id, userId)));
   if (!row) throw notFound('Despesa');
   return row;
 }
 
 export async function ownedIncome(tx: DbOrTx, userId: string, id: string) {
-  const [row] = await tx.select().from(receita).where(and(eq(receita.id, id), eq(receita.usuario_id, userId)));
+  const [row] = await tx.select().from(incomes).where(and(eq(incomes.id, id), eq(incomes.user_id, userId)));
   if (!row) throw notFound('Receita');
   return row;
 }
 
 export async function ownedExpenseInstallment(tx: DbOrTx, userId: string, id: string, lock = false) {
   const q = tx
-    .select({ parcela: despesaParcela, despesa })
-    .from(despesaParcela)
-    .innerJoin(despesa, eq(despesa.id, despesaParcela.despesa_id))
-    .where(and(eq(despesaParcela.id, id), eq(despesa.usuario_id, userId)));
-  const [row] = lock ? await q.for('update', { of: despesaParcela }) : await q;
+    .select({ installment: expenseInstallments, expense: expenses })
+    .from(expenseInstallments)
+    .innerJoin(expenses, eq(expenses.id, expenseInstallments.expense_id))
+    .where(and(eq(expenseInstallments.id, id), eq(expenses.user_id, userId)));
+  const [row] = lock ? await q.for('update', { of: expenseInstallments }) : await q;
   if (!row) throw notFound('Parcela');
   return row;
 }
 
 export async function ownedIncomeInstallment(tx: DbOrTx, userId: string, id: string, lock = false) {
   const q = tx
-    .select({ parcela: receitaParcela, receita })
-    .from(receitaParcela)
-    .innerJoin(receita, eq(receita.id, receitaParcela.receita_id))
-    .where(and(eq(receitaParcela.id, id), eq(receita.usuario_id, userId)));
-  const [row] = lock ? await q.for('update', { of: receitaParcela }) : await q;
+    .select({ installment: incomeInstallments, income: incomes })
+    .from(incomeInstallments)
+    .innerJoin(incomes, eq(incomes.id, incomeInstallments.income_id))
+    .where(and(eq(incomeInstallments.id, id), eq(incomes.user_id, userId)));
+  const [row] = lock ? await q.for('update', { of: incomeInstallments }) : await q;
   if (!row) throw notFound('Parcela');
   return row;
 }

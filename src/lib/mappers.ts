@@ -1,158 +1,130 @@
 /**
- * Converte linhas do banco (nomes em português, enums em MAIÚSCULAS) para os
- * DTOs que o frontend Angular já usa (src/app/core/models), e vice-versa.
+ * Converte linhas do banco para os DTOs que o frontend Angular usa
+ * (src/app/core/models). Os nomes já coincidem; aqui só se ajustam tipos
+ * (numeric → number, Date → ISO string) e alguns campos derivados.
  */
 import type * as s from '../db/schema.js';
-import type { Periodicidade, TipoLancamento } from './finance.js';
 
 type Row<T extends { $inferSelect: unknown }> = T['$inferSelect'];
 
 const iso = (d: Date | string | null) => (d === null ? null : new Date(d).toISOString());
 const num = (v: string | null) => (v === null ? null : Number(v));
 
-// ─── enums ──────────────────────────────────────────────────────────────────
-export const TIPO_LANC = { one_time: 'UNICA', installment: 'PARCELADA', fixed: 'FIXA' } as const;
-export const TIPO_LANC_REV: Record<TipoLancamento, keyof typeof TIPO_LANC> = {
-  UNICA: 'one_time',
-  PARCELADA: 'installment',
-  FIXA: 'fixed',
-};
-export const PERIOD = {
-  monthly: 'MENSAL',
-  bimonthly: 'BIMESTRAL',
-  quarterly: 'TRIMESTRAL',
-  semiannually: 'SEMESTRAL',
-  annually: 'ANUAL',
-} as const;
-export const PERIOD_REV: Record<Periodicidade, keyof typeof PERIOD> = {
-  MENSAL: 'monthly',
-  BIMESTRAL: 'bimonthly',
-  TRIMESTRAL: 'quarterly',
-  SEMESTRAL: 'semiannually',
-  ANUAL: 'annually',
-};
-export const CAT_TIPO = { expense: 'DESPESA', income: 'RECEITA' } as const;
-export const DESP_STATUS = { pending: 'PENDENTE', paid: 'PAGA', canceled: 'CANCELADA' } as const;
-export const REC_STATUS = { pending: 'PENDENTE', received: 'RECEBIDA', canceled: 'CANCELADA' } as const;
-const rev = <T extends Record<string, string>>(o: T) =>
-  Object.fromEntries(Object.entries(o).map(([k, v]) => [v, k])) as { [K in keyof T as T[K]]: K };
-
-// ─── entidades ──────────────────────────────────────────────────────────────
-export const toUser = (u: Row<typeof s.usuario>) => ({
+export const toUser = (u: Row<typeof s.users>) => ({
   id: u.id,
   created_at: iso(u.created_at)!,
   updated_at: iso(u.updated_at)!,
-  deleted_at: iso(u.excluido_em),
-  name: u.nome,
+  deleted_at: iso(u.deleted_at),
+  name: u.name,
   email: u.email,
-  status: u.excluido_em ? 'deleted' : u.ativo ? 'active' : 'inactive',
+  status: u.deleted_at ? 'deleted' : u.active ? 'active' : 'inactive',
 });
 
-export const toBank = (b: Row<typeof s.banco>) => ({
+export const toBank = (b: Row<typeof s.banks>) => ({
   id: b.id,
-  user_id: b.usuario_id,
+  user_id: b.user_id,
   created_at: iso(b.created_at)!,
   updated_at: iso(b.updated_at)!,
-  name: b.nome,
-  initial_balance: Number(b.saldo_inicial),
-  current_balance: Number(b.saldo_atual),
-  active: b.ativo,
+  name: b.name,
+  initial_balance: Number(b.initial_balance),
+  current_balance: Number(b.current_balance),
+  active: b.active,
   pluggy_account_id: b.pluggy_account_id,
 });
 
-export const toCategory = (c: Row<typeof s.categoria>) => ({
+export const toCategory = (c: Row<typeof s.categories>) => ({
   id: c.id,
-  user_id: c.usuario_id,
+  user_id: c.user_id,
   created_at: iso(c.created_at)!,
   updated_at: iso(c.updated_at)!,
-  name: c.nome,
-  type: rev(CAT_TIPO)[c.tipo],
-  active: c.ativo,
+  name: c.name,
+  type: c.type,
+  active: c.active,
 });
 
-export const toCard = (c: Row<typeof s.cartao>) => ({
+export const toCard = (c: Row<typeof s.creditCards>) => ({
   id: c.id,
-  user_id: c.usuario_id,
-  bank_id: c.banco_id,
+  user_id: c.user_id,
+  bank_id: c.bank_id,
   created_at: iso(c.created_at)!,
   updated_at: iso(c.updated_at)!,
-  active: c.ativo,
-  number: c.final === null ? null : Number(c.final),
-  nickname: c.nome,
-  limit: num(c.limite),
-  closing_day: c.dia_fechamento,
-  due_day: c.dia_vencimento,
+  active: c.active,
+  number: c.last_digits === null ? null : Number(c.last_digits),
+  nickname: c.nickname,
+  limit: num(c.credit_limit),
+  closing_day: c.closing_day,
+  due_day: c.due_day,
   pluggy_account_id: c.pluggy_account_id,
 });
 
-export const toExpense = (d: Row<typeof s.despesa>) => ({
-  id: d.id,
-  user_id: d.usuario_id,
-  category_id: d.categoria_id,
-  credit_card_id: d.cartao_id,
-  created_at: iso(d.created_at)!,
-  updated_at: iso(d.updated_at)!,
-  name: d.nome,
-  type: TIPO_LANC_REV[d.tipo],
-  total_amount: Number(d.valor_total),
-  installment_count: d.qtd_parcelas,
-  frequency: d.periodicidade ? PERIOD_REV[d.periodicidade] : null,
-  notes: d.observacoes,
-  active: d.ativa,
-  imported: d.id_externo !== null,
+export const toExpense = (e: Row<typeof s.expenses>) => ({
+  id: e.id,
+  user_id: e.user_id,
+  category_id: e.category_id,
+  credit_card_id: e.credit_card_id,
+  created_at: iso(e.created_at)!,
+  updated_at: iso(e.updated_at)!,
+  name: e.name,
+  type: e.type,
+  total_amount: Number(e.total_amount),
+  installment_count: e.installment_count,
+  frequency: e.frequency,
+  notes: e.notes,
+  active: e.active,
+  imported: e.external_id !== null,
 });
 
-export const toIncome = (r: Row<typeof s.receita>) => ({
-  id: r.id,
-  user_id: r.usuario_id,
-  category_id: r.categoria_id,
-  created_at: iso(r.created_at)!,
-  updated_at: iso(r.updated_at)!,
-  name: r.nome,
-  type: TIPO_LANC_REV[r.tipo],
-  total_amount: Number(r.valor_total),
-  installment_count: r.qtd_parcelas,
-  frequency: r.periodicidade ? PERIOD_REV[r.periodicidade] : null,
-  notes: r.observacoes,
-  active: r.ativa,
+export const toIncome = (i: Row<typeof s.incomes>) => ({
+  id: i.id,
+  user_id: i.user_id,
+  category_id: i.category_id,
+  created_at: iso(i.created_at)!,
+  updated_at: iso(i.updated_at)!,
+  name: i.name,
+  type: i.type,
+  total_amount: Number(i.total_amount),
+  installment_count: i.installment_count,
+  frequency: i.frequency,
+  notes: i.notes,
+  active: i.active,
 });
 
-export const toExpenseInstallment = (p: Row<typeof s.despesaParcela>) => ({
+export const toExpenseInstallment = (p: Row<typeof s.expenseInstallments>) => ({
   id: p.id,
-  expense_id: p.despesa_id,
-  bank_id: p.banco_id,
+  expense_id: p.expense_id,
+  bank_id: p.bank_id,
   created_at: iso(p.created_at)!,
   updated_at: iso(p.updated_at)!,
-  installment_number: p.numero_parcela,
-  amount: Number(p.valor),
-  due_date: p.data_vencimento,
-  payment_date: p.data_pagamento,
-  status: rev(DESP_STATUS)[p.status],
+  installment_number: p.installment_number,
+  amount: Number(p.amount),
+  due_date: p.due_date,
+  payment_date: p.payment_date,
+  status: p.status,
 });
 
-export const toIncomeInstallment = (p: Row<typeof s.receitaParcela>) => ({
+export const toIncomeInstallment = (p: Row<typeof s.incomeInstallments>) => ({
   id: p.id,
-  income_id: p.receita_id,
-  bank_id: p.banco_id,
+  income_id: p.income_id,
+  bank_id: p.bank_id,
   created_at: iso(p.created_at)!,
   updated_at: iso(p.updated_at)!,
-  installment_number: p.numero_parcela,
-  amount: Number(p.valor),
-  due_date: p.data_vencimento,
-  payment_date: p.data_pagamento,
-  status: rev(REC_STATUS)[p.status],
+  installment_number: p.installment_number,
+  amount: Number(p.amount),
+  due_date: p.due_date,
+  payment_date: p.payment_date,
+  status: p.status,
 });
 
-export const toTransaction = (m: Row<typeof s.movimentacaoBancaria>) => ({
-  id: m.id,
-  bank_id: m.banco_id,
-  expense_installment_id: m.despesa_parcela_id,
-  income_installment_id: m.receita_parcela_id,
-  created_at: iso(m.created_at)!,
-  updated_at: iso(m.updated_at)!,
-  type: m.tipo === 'ENTRADA' ? 'income' : 'expense',
-  amount: Number(m.valor),
-  transaction_date: iso(m.data_movimentacao)!,
-  description: m.descricao,
-  source: m.origem === 'PLUGGY' ? 'pluggy' : 'manual',
+export const toTransaction = (t: Row<typeof s.bankTransactions>) => ({
+  id: t.id,
+  bank_id: t.bank_id,
+  expense_installment_id: t.expense_installment_id,
+  income_installment_id: t.income_installment_id,
+  created_at: iso(t.created_at)!,
+  updated_at: iso(t.updated_at)!,
+  type: t.type,
+  amount: Number(t.amount),
+  transaction_date: iso(t.transaction_date)!,
+  description: t.description,
+  source: t.source,
 });

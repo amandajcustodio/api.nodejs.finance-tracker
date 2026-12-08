@@ -4,14 +4,14 @@ import { z } from 'zod';
 import { dummyHash, verifyPassword } from '../auth/password.js';
 import { endSession, rotateSession, startSession } from '../auth/session.js';
 import { db } from '../db/client.js';
-import { usuario } from '../db/schema.js';
+import { users } from '../db/schema.js';
 import { requireAuth } from '../http/middleware.js';
 import { body, type AppEnv } from '../http/types.js';
 import { HttpError, unauthorized } from '../lib/errors.js';
 import { toUser } from '../lib/mappers.js';
 
-const MAX_TENTATIVAS = 5;
-const BLOQUEIO_MS = 15 * 60 * 1000;
+const MAX_ATTEMPTS = 5;
+const LOCK_MS = 15 * 60 * 1000;
 const INVALID = 'E-mail ou senha inválidos.';
 
 export const authRoutes = new Hono<AppEnv>()
@@ -22,34 +22,31 @@ export const authRoutes = new Hono<AppEnv>()
     );
     const [user] = await db()
       .select()
-      .from(usuario)
-      .where(sql`lower(${usuario.email}) = ${input.email.toLowerCase()}`);
+      .from(users)
+      .where(sql`lower(${users.email}) = ${input.email.toLowerCase()}`);
 
     if (!user) {
       await verifyPassword(await dummyHash(), input.password); // tempo constante
       throw unauthorized(INVALID);
     }
-    if (user.bloqueado_ate && user.bloqueado_ate > new Date()) {
+    if (user.locked_until && user.locked_until > new Date()) {
       throw new HttpError(429, 'Muitas tentativas. Tente novamente em alguns minutos.', 'LOCKED');
     }
 
-    const ok = await verifyPassword(user.senha, input.password);
-    if (!ok || !user.ativo || user.excluido_em) {
-      const tentativas = user.tentativas_falhas + 1;
+    const ok = await verifyPassword(user.password_hash, input.password);
+    if (!ok || !user.active || user.deleted_at) {
+      const attempts = user.failed_attempts + 1;
       await db()
-        .update(usuario)
+        .update(users)
         .set({
-          tentativas_falhas: tentativas >= MAX_TENTATIVAS ? 0 : tentativas,
-          bloqueado_ate: tentativas >= MAX_TENTATIVAS ? new Date(Date.now() + BLOQUEIO_MS) : null,
+          failed_attempts: attempts >= MAX_ATTEMPTS ? 0 : attempts,
+          locked_until: attempts >= MAX_ATTEMPTS ? new Date(Date.now() + LOCK_MS) : null,
         })
-        .where(eq(usuario.id, user.id));
+        .where(eq(users.id, user.id));
       throw unauthorized(INVALID);
     }
 
-    await db()
-      .update(usuario)
-      .set({ tentativas_falhas: 0, bloqueado_ate: null })
-      .where(eq(usuario.id, user.id));
+    await db().update(users).set({ failed_attempts: 0, locked_until: null }).where(eq(users.id, user.id));
     await startSession(c, user.id);
     return c.json(toUser(user));
   })
@@ -62,7 +59,7 @@ export const authRoutes = new Hono<AppEnv>()
     return c.body(null, 204);
   })
   .get('/me', requireAuth, async (c) => {
-    const [user] = await db().select().from(usuario).where(eq(usuario.id, c.get('userId')));
+    const [user] = await db().select().from(users).where(eq(users.id, c.get('userId')));
     if (!user) throw unauthorized();
     return c.json(toUser(user));
   });

@@ -1,15 +1,18 @@
 /**
  * Notificações push:
- *  - WEB (PWA instalada no navegador/celular): Web Push com chaves VAPID.
- *  - ANDROID (APK Capacitor): Firebase Cloud Messaging (FCM HTTP v1 via firebase-admin).
+ *  - web (PWA instalada no navegador/celular): Web Push com chaves VAPID.
+ *  - android (APK Capacitor): Firebase Cloud Messaging (FCM HTTP v1 via firebase-admin).
  * O texto da notificação traz apenas nome e valor da parcela — nunca saldo ou dados de conta,
  * já que pode aparecer na tela de bloqueio.
  */
 import { and, eq, inArray } from 'drizzle-orm';
 import * as webpush from 'web-push';
 import { db } from '../db/client.js';
-import { dispositivoPush, notificacaoEnviada } from '../db/schema.js';
+import { pushDevices, sentNotifications } from '../db/schema.js';
 import { env } from '../env.js';
+
+/** Canal de notificação do Android — precisa ser o mesmo criado no app (push.service.ts). */
+export const ANDROID_CHANNEL_ID = 'due-dates';
 
 export interface PushMessage {
   title: string;
@@ -42,14 +45,14 @@ async function fcm(): Promise<Messaging | null> {
 }
 
 export async function sendToUser(userId: string, msg: PushMessage): Promise<number> {
-  const devices = await db().select().from(dispositivoPush).where(eq(dispositivoPush.usuario_id, userId));
+  const devices = await db().select().from(pushDevices).where(eq(pushDevices.user_id, userId));
   const dead: string[] = [];
   let sent = 0;
 
   for (const d of devices) {
     try {
-      if (d.plataforma === 'WEB') {
-        if (!setupVapid() || !d.assinatura) continue;
+      if (d.platform === 'web') {
+        if (!setupVapid() || !d.subscription) continue;
         // Formato entendido pelo service worker do Angular (ngsw).
         const payload = JSON.stringify({
           notification: {
@@ -61,7 +64,7 @@ export async function sendToUser(userId: string, msg: PushMessage): Promise<numb
             data: { onActionClick: { default: { operation: 'navigateLastFocusedOrOpen', url: msg.url } } },
           },
         });
-        await webpush.sendNotification(d.assinatura as webpush.PushSubscription, payload, { TTL: 86_400 });
+        await webpush.sendNotification(d.subscription as webpush.PushSubscription, payload, { TTL: 86_400 });
       } else {
         const m = await fcm();
         if (!m) continue;
@@ -69,7 +72,7 @@ export async function sendToUser(userId: string, msg: PushMessage): Promise<numb
           token: d.token,
           notification: { title: msg.title, body: msg.body },
           data: { url: msg.url },
-          android: { priority: 'high', notification: { tag: msg.tag, channelId: 'vencimentos' } },
+          android: { priority: 'high', notification: { tag: msg.tag, channelId: ANDROID_CHANNEL_ID } },
         });
       }
       sent++;
@@ -86,22 +89,22 @@ export async function sendToUser(userId: string, msg: PushMessage): Promise<numb
       }
     }
   }
-  if (dead.length) await db().delete(dispositivoPush).where(inArray(dispositivoPush.id, dead));
+  if (dead.length) await db().delete(pushDevices).where(inArray(pushDevices.id, dead));
   return sent;
 }
 
 /** Registra que uma notificação foi enviada; retorna false se já tinha sido. */
-export async function claimNotification(userId: string, chave: string): Promise<boolean> {
+export async function claimNotification(userId: string, key: string): Promise<boolean> {
   const rows = await db()
-    .insert(notificacaoEnviada)
-    .values({ usuario_id: userId, chave })
+    .insert(sentNotifications)
+    .values({ user_id: userId, key })
     .onConflictDoNothing()
-    .returning({ id: notificacaoEnviada.id });
+    .returning({ id: sentNotifications.id });
   return rows.length > 0;
 }
 
-export async function releaseNotification(userId: string, chave: string) {
+export async function releaseNotification(userId: string, key: string) {
   await db()
-    .delete(notificacaoEnviada)
-    .where(and(eq(notificacaoEnviada.usuario_id, userId), eq(notificacaoEnviada.chave, chave)));
+    .delete(sentNotifications)
+    .where(and(eq(sentNotifications.user_id, userId), eq(sentNotifications.key, key)));
 }

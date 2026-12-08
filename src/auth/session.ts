@@ -12,7 +12,7 @@ import type { Context } from 'hono';
 import { deleteCookie, getCookie, setCookie } from 'hono/cookie';
 import { jwtVerify, SignJWT } from 'jose';
 import { db } from '../db/client.js';
-import { sessao, usuario } from '../db/schema.js';
+import { sessions, users } from '../db/schema.js';
 import { env, isProd } from '../env.js';
 import { randomToken, sha256 } from '../lib/crypto.js';
 import { unauthorized } from '../lib/errors.js';
@@ -64,14 +64,14 @@ export function clearCookies(c: Context): void {
 export async function startSession(c: Context, userId: string): Promise<void> {
   const refresh = randomToken();
   const [row] = await db()
-    .insert(sessao)
+    .insert(sessions)
     .values({
-      usuario_id: userId,
+      user_id: userId,
       token_hash: sha256(refresh),
-      expira_em: new Date(Date.now() + REFRESH_TTL_S * 1000),
+      expires_at: new Date(Date.now() + REFRESH_TTL_S * 1000),
       user_agent: c.req.header('user-agent')?.slice(0, 300) ?? null,
     })
-    .returning({ id: sessao.id });
+    .returning({ id: sessions.id });
   writeCookies(c, await signAccess(userId, row.id), refresh);
 }
 
@@ -81,37 +81,37 @@ export async function rotateSession(c: Context): Promise<string> {
   const hash = sha256(presented);
 
   const result = await db().transaction(async (tx): Promise<{ reused: string } | { userId: string }> => {
-    const [current] = await tx.select().from(sessao).where(eq(sessao.token_hash, hash)).for('update');
+    const [current] = await tx.select().from(sessions).where(eq(sessions.token_hash, hash)).for('update');
     if (!current) throw unauthorized();
 
     // Token já usado: possível roubo. A revogação geral acontece FORA desta transação,
     // senão o erro lançado aqui desfaria a própria revogação.
-    if (current.revogada_em) return { reused: current.usuario_id };
-    if (current.expira_em < new Date()) throw unauthorized('Sessão expirada.');
+    if (current.revoked_at) return { reused: current.user_id };
+    if (current.expires_at < new Date()) throw unauthorized('Sessão expirada.');
 
-    const [user] = await tx.select().from(usuario).where(eq(usuario.id, current.usuario_id));
-    if (!user || !user.ativo || user.excluido_em) throw unauthorized();
+    const [user] = await tx.select().from(users).where(eq(users.id, current.user_id));
+    if (!user || !user.active || user.deleted_at) throw unauthorized();
 
-    await tx.update(sessao).set({ revogada_em: new Date() }).where(eq(sessao.id, current.id));
+    await tx.update(sessions).set({ revoked_at: new Date() }).where(eq(sessions.id, current.id));
     const refresh = randomToken();
     const [next] = await tx
-      .insert(sessao)
+      .insert(sessions)
       .values({
-        usuario_id: user.id,
+        user_id: user.id,
         token_hash: sha256(refresh),
-        expira_em: current.expira_em, // não estende a vida máxima da sessão
+        expires_at: current.expires_at, // não estende a vida máxima da sessão
         user_agent: current.user_agent,
       })
-      .returning({ id: sessao.id });
+      .returning({ id: sessions.id });
     writeCookies(c, await signAccess(user.id, next.id), refresh);
     return { userId: user.id };
   });
 
   if ('reused' in result) {
     await db()
-      .update(sessao)
-      .set({ revogada_em: new Date() })
-      .where(and(eq(sessao.usuario_id, result.reused), isNull(sessao.revogada_em)));
+      .update(sessions)
+      .set({ revoked_at: new Date() })
+      .where(and(eq(sessions.user_id, result.reused), isNull(sessions.revoked_at)));
     clearCookies(c);
     throw unauthorized('Sessão inválida. Entre novamente.');
   }
@@ -121,19 +121,19 @@ export async function rotateSession(c: Context): Promise<string> {
 export async function endSession(c: Context): Promise<void> {
   const presented = getCookie(c, names().refresh);
   if (presented) {
-    await db().update(sessao).set({ revogada_em: new Date() }).where(eq(sessao.token_hash, sha256(presented)));
+    await db().update(sessions).set({ revoked_at: new Date() }).where(eq(sessions.token_hash, sha256(presented)));
   }
   clearCookies(c);
 }
 
 export async function revokeAllSessions(userId: string, exceptSessionId?: string): Promise<void> {
   const rows = await db()
-    .select({ id: sessao.id })
-    .from(sessao)
-    .where(and(eq(sessao.usuario_id, userId), isNull(sessao.revogada_em)));
+    .select({ id: sessions.id })
+    .from(sessions)
+    .where(and(eq(sessions.user_id, userId), isNull(sessions.revoked_at)));
   for (const row of rows) {
     if (row.id !== exceptSessionId) {
-      await db().update(sessao).set({ revogada_em: new Date() }).where(eq(sessao.id, row.id));
+      await db().update(sessions).set({ revoked_at: new Date() }).where(eq(sessions.id, row.id));
     }
   }
 }
@@ -156,17 +156,17 @@ export async function authenticate(c: Context): Promise<{ userId: string; sessio
     throw unauthorized('Sessão expirada.');
   }
   const [row] = await db()
-    .select({ id: sessao.id })
-    .from(sessao)
-    .innerJoin(usuario, eq(usuario.id, sessao.usuario_id))
+    .select({ id: sessions.id })
+    .from(sessions)
+    .innerJoin(users, eq(users.id, sessions.user_id))
     .where(
       and(
-        eq(sessao.id, sessionId),
-        eq(sessao.usuario_id, userId),
-        isNull(sessao.revogada_em),
-        gt(sessao.expira_em, new Date()),
-        eq(usuario.ativo, true),
-        isNull(usuario.excluido_em),
+        eq(sessions.id, sessionId),
+        eq(sessions.user_id, userId),
+        isNull(sessions.revoked_at),
+        gt(sessions.expires_at, new Date()),
+        eq(users.active, true),
+        isNull(users.deleted_at),
       ),
     );
   if (!row) throw unauthorized('Sessão encerrada.');
