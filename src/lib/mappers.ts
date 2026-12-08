@@ -115,11 +115,80 @@ export const toIncomeInstallment = (p: Row<typeof s.incomeInstallments>) => ({
   status: p.status,
 });
 
+export const toInvestment = (i: Row<typeof s.investments>) => ({
+  id: i.id,
+  user_id: i.user_id,
+  bank_id: i.bank_id,
+  institution_name: i.institution_name,
+  goal_id: i.goal_id,
+  created_at: iso(i.created_at)!,
+  updated_at: iso(i.updated_at)!,
+  name: i.name,
+  type: i.type,
+  invested_amount: Number(i.invested_amount),
+  current_value: Number(i.current_value),
+  total_income: Number(i.total_income),
+  start_date: i.start_date,
+  maturity_date: i.maturity_date,
+  indexer: i.indexer,
+  rate: num(i.rate),
+  liquidity: i.liquidity,
+  liquidity_days: i.liquidity_days,
+  risk: i.risk,
+  tax_exempt: i.tax_exempt,
+  ticker: i.ticker,
+  quantity: num(i.quantity),
+  auto_quote: i.auto_quote,
+  last_quote_at: iso(i.last_quote_at),
+  notes: i.notes,
+  active: i.active,
+  imported: i.external_id !== null,
+});
+
+export const toInvestmentMovement = (m: Row<typeof s.investmentMovements>) => ({
+  id: m.id,
+  investment_id: m.investment_id,
+  bank_id: m.bank_id,
+  created_at: iso(m.created_at)!,
+  updated_at: iso(m.updated_at)!,
+  type: m.type,
+  date: m.date,
+  amount: Number(m.amount),
+  quantity: num(m.quantity),
+  notes: m.notes,
+});
+
+export const toValuation = (v: Row<typeof s.investmentValuations>) => ({
+  id: v.id,
+  investment_id: v.investment_id,
+  date: v.date,
+  value: Number(v.value),
+  invested: Number(v.invested),
+  source: v.source,
+});
+
+export const toGoal = (g: Row<typeof s.investmentGoals>) => ({
+  id: g.id,
+  user_id: g.user_id,
+  created_at: iso(g.created_at)!,
+  updated_at: iso(g.updated_at)!,
+  name: g.name,
+  target_amount: Number(g.target_amount),
+  target_date: g.target_date,
+  active: g.active,
+});
+
+export const toTarget = (t: Row<typeof s.investmentTargets>) => ({
+  type: t.type,
+  percent: Number(t.percent),
+});
+
 export const toTransaction = (t: Row<typeof s.bankTransactions>) => ({
   id: t.id,
   bank_id: t.bank_id,
   expense_installment_id: t.expense_installment_id,
   income_installment_id: t.income_installment_id,
+  investment_movement_id: t.investment_movement_id,
   created_at: iso(t.created_at)!,
   updated_at: iso(t.updated_at)!,
   type: t.type,

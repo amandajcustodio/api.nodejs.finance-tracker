@@ -20,6 +20,8 @@ const schema = z.object({
   VAPID_SUBJECT: z.string().default('mailto:admin@example.com'),
   /** JSON da service account do Firebase (para push no Android), em base64. */
   FIREBASE_SERVICE_ACCOUNT_B64: z.string().optional(),
+  /** Token gratuito de https://brapi.dev para cotações da B3 (sem ele, só alguns tickers de teste). */
+  BRAPI_TOKEN: z.string().optional(),
 });
 
 export type Env = z.infer<typeof schema>;

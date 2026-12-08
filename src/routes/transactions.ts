@@ -11,6 +11,11 @@ import {
   expenses,
   incomeInstallments,
   incomes,
+  investmentGoals,
+  investmentMovements,
+  investments,
+  investmentTargets,
+  investmentValuations,
   users,
 } from '../db/schema.js';
 import { body, type AppEnv } from '../http/types.js';
@@ -24,6 +29,11 @@ import {
   toExpenseInstallment,
   toIncome,
   toIncomeInstallment,
+  toGoal,
+  toInvestment,
+  toInvestmentMovement,
+  toTarget,
+  toValuation,
   toTransaction,
   toUser,
 } from '../lib/mappers.js';
@@ -69,7 +79,7 @@ export const transactionRoutes = new Hono<AppEnv>()
 export const bootstrapRoute = new Hono<AppEnv>().get('/', async (c) => {
   const userId = c.get('userId');
   const d = db();
-  const [user, bankRows, categoryRows, cardRows, expenseRows, expenseInst, incomeRows, incomeInst, transactions] =
+  const [user, bankRows, categoryRows, cardRows, expenseRows, expenseInst, incomeRows, incomeInst, transactions, investmentRows, movementRows, valuationRows, goalRows, targetRows] =
     await Promise.all([
       d.select().from(users).where(eq(users.id, userId)),
       d.select().from(banks).where(eq(banks.user_id, userId)).orderBy(asc(banks.name)),
@@ -92,6 +102,20 @@ export const bootstrapRoute = new Hono<AppEnv>().get('/', async (c) => {
         .from(bankTransactions)
         .innerJoin(banks, eq(banks.id, bankTransactions.bank_id))
         .where(eq(banks.user_id, userId)),
+      d.select().from(investments).where(eq(investments.user_id, userId)).orderBy(asc(investments.name)),
+      d
+        .select({ m: investmentMovements })
+        .from(investmentMovements)
+        .innerJoin(investments, eq(investments.id, investmentMovements.investment_id))
+        .where(eq(investments.user_id, userId)),
+      d
+        .select({ v: investmentValuations })
+        .from(investmentValuations)
+        .innerJoin(investments, eq(investments.id, investmentValuations.investment_id))
+        .where(eq(investments.user_id, userId))
+        .orderBy(asc(investmentValuations.date)),
+      d.select().from(investmentGoals).where(eq(investmentGoals.user_id, userId)).orderBy(asc(investmentGoals.name)),
+      d.select().from(investmentTargets).where(eq(investmentTargets.user_id, userId)),
     ]);
   return c.json({
     user: user[0] ? toUser(user[0]) : null,
@@ -103,5 +127,10 @@ export const bootstrapRoute = new Hono<AppEnv>().get('/', async (c) => {
     incomes: incomeRows.map(toIncome),
     income_installments: incomeInst.map((r) => toIncomeInstallment(r.p)),
     bank_transactions: transactions.map((r) => toTransaction(r.t)),
+    investments: investmentRows.map(toInvestment),
+    investment_movements: movementRows.map((r) => toInvestmentMovement(r.m)),
+    investment_valuations: valuationRows.map((r) => toValuation(r.v)),
+    investment_goals: goalRows.map(toGoal),
+    investment_targets: targetRows.map(toTarget),
   });
 });

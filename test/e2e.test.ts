@@ -117,6 +117,7 @@ describe('API', () => {
   let incomeCategory = '';
   let expenseId = '';
   let installments: { id: string; amount: number; status: string }[] = [];
+  let investmentId = '';
 
   it('rejeita login inválido sem revelar se o e-mail existe', async () => {
     const r1 = await a.post('/auth/login', { email: 'naoexiste@teste.com', password: 'x' });
@@ -255,6 +256,130 @@ describe('API', () => {
     assert.equal(ok.body.number, 1234);
   });
 
+  it('investimentos: cria com aporte inicial (com e sem banco), valida e isola', async () => {
+    const base = {
+      name: 'CDB Banco X', type: 'fixed_income', bank_id: bankId, institution_name: null, goal_id: null,
+      invested_amount: 1000, current_value: null, quantity: null, debit_bank_id: bankId,
+      start_date: '2026-01-10', maturity_date: '2028-01-10', indexer: 'cdi', rate: 110, liquidity: 'at_maturity',
+      liquidity_days: null, risk: 'low', tax_exempt: false, ticker: null, auto_quote: false, notes: null,
+    };
+    const r = await a.post('/investments', base);
+    assert.equal(r.status, 201);
+    const inv = r.body.investments[0];
+    investmentId = inv.id;
+    assert.equal(inv.invested_amount, 1000);
+    assert.equal(inv.current_value, 1000);
+    assert.equal(inv.rate, 110);
+    assert.equal(r.body.investment_movements.length, 1);
+    assert.equal(r.body.bank_transactions[0].investment_movement_id, r.body.investment_movements[0].id);
+    assert.equal(r.body.banks[0].current_balance, 4400, 'aporte inicial sai do banco');
+
+    assert.equal((await a.post('/investments', { ...base, invested_amount: 0 })).status, 400);
+    assert.equal((await a.post('/investments', { ...base, type: 'loteria' })).status, 400);
+    assert.equal((await a.post('/investments', { ...base, maturity_date: '2025-01-01' })).status, 400);
+    assert.equal((await a.post('/investments', { ...base, user_id: 'hack' })).status, 400);
+    assert.equal((await a.post('/investments', { ...base, auto_quote: true, ticker: 'ABC' })).status, 400, 'renda fixa sem cotação');
+    assert.equal((await b.post('/investments', base)).status, 404, 'banco de outro usuário');
+    assert.equal((await b.patch(`/investments/${investmentId}`, { current_value: 1 })).status, 404);
+    assert.equal((await b.get('/investments')).body.length, 0);
+
+    const up = await a.patch(`/investments/${investmentId}`, { current_value: 1100 });
+    assert.equal(up.status, 200);
+    assert.equal(up.body.investments[0].current_value, 1100);
+    assert.equal(up.body.investments[0].invested_amount, 1000);
+    assert.equal(up.body.investment_valuations[0].value, 1100);
+    assert.equal((await a.patch(`/investments/${investmentId}`, { invested_amount: 5 })).status, 400, 'custo só muda por movimento');
+    assert.equal((await a.patch(`/investments/${investmentId}`, { maturity_date: '2025-01-01' })).status, 400);
+  });
+
+  it('investimentos: resgate reduz custo na proporção; proventos; excluir desfaz tudo', async () => {
+    const mv = (body: object) => a.post(`/investments/${investmentId}/movements`, { quantity: null, notes: null, ...body });
+    const w = await mv({ type: 'withdrawal', date: '2026-06-01', amount: 550, bank_id: null });
+    assert.equal(w.status, 201);
+    assert.equal(w.body.investments[0].current_value, 550);
+    assert.equal(w.body.investments[0].invested_amount, 500, 'resgatou 50% → custo cai 50%');
+    assert.equal(w.body.banks, undefined, 'sem banco não mexe em saldo');
+
+    const inc = await mv({ type: 'income', date: '2026-06-02', amount: 20, bank_id: bankId });
+    assert.equal(inc.body.investments[0].total_income, 20);
+    assert.equal(inc.body.banks[0].current_balance, 4420);
+
+    assert.equal((await mv({ type: 'withdrawal', date: '2026-06-01', amount: 9999, bank_id: null })).status, 400);
+    assert.equal((await mv({ type: 'contribution', date: '2099-01-01', amount: 10, bank_id: null })).status, 400);
+    assert.equal((await b.post(`/investments/${investmentId}/movements`, { type: 'income', date: '2026-06-01', amount: 1, quantity: null, bank_id: null, notes: null })).status, 404);
+    assert.equal((await b.req('DELETE', `/investments/movements/${w.body.investment_movements[0].id}`)).status, 404);
+
+    const d1 = await a.req('DELETE', `/investments/movements/${w.body.investment_movements[0].id}`);
+    assert.equal(d1.status, 200);
+    assert.equal(d1.body.investments[0].current_value, 1100);
+    assert.equal(d1.body.investments[0].invested_amount, 1000);
+    const d2 = await a.req('DELETE', `/investments/movements/${inc.body.investment_movements[0].id}`);
+    assert.equal(d2.body.investments[0].total_income, 0);
+    assert.equal(d2.body.removed_transaction_ids.length, 1);
+    assert.equal(d2.body.banks[0].current_balance, 4400, 'devolve o saldo');
+  });
+
+  it('investimentos: cripto sem banco e cotação automática (Binance simulada)', async () => {
+    const realFetch = globalThis.fetch;
+    const r = await a.post('/investments', {
+      name: 'Bitcoin', type: 'crypto', bank_id: null, institution_name: 'Binance', goal_id: null,
+      invested_amount: 500, current_value: null, quantity: 0.01, debit_bank_id: null,
+      start_date: '2026-02-01', maturity_date: null, indexer: null, rate: null, liquidity: 'daily',
+      liquidity_days: null, risk: 'high', tax_exempt: false, ticker: 'btc', auto_quote: true, notes: null,
+    });
+    assert.equal(r.status, 201);
+    assert.equal(r.body.banks, undefined);
+    assert.equal(r.body.investments[0].ticker, 'BTC');
+    assert.equal(r.body.investments[0].quantity, 0.01);
+    const btcId = r.body.investments[0].id;
+    globalThis.fetch = (async (input: string | URL) => {
+      const url = String(input);
+      if (url.includes('api.binance.com') && url.includes('BTCBRL')) return new Response(JSON.stringify({ price: '400000.00' }), { status: 200 });
+      return new Response('{}', { status: 404 });
+    }) as typeof fetch;
+    try {
+      const q = await a.post('/investments/quotes');
+      assert.equal(q.status, 200);
+      assert.equal(q.body.updated, 1);
+      assert.deepEqual(q.body.errors, []);
+      assert.equal(q.body.investments[0].current_value, 4000);
+      assert.ok(q.body.investments[0].last_quote_at);
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+    // sem cotação automática daqui em diante (o cron dos testes não deve ir à rede)
+    assert.equal((await a.patch(`/investments/${btcId}`, { auto_quote: false })).status, 200);
+  });
+
+  it('investimentos: metas e alocação ideal', async () => {
+    const g = await a.post('/investment-goals', { name: 'Reserva de emergência', target_amount: 10000, target_date: null });
+    assert.equal(g.status, 201);
+    assert.equal((await a.post('/investment-goals', { name: 'X', target_amount: 0, target_date: null })).status, 400);
+    assert.equal((await b.patch(`/investment-goals/${g.body.id}`, { name: 'Roubada' })).status, 404);
+    assert.equal((await b.post('/investments', {
+      name: 'X', type: 'other', bank_id: null, institution_name: null, goal_id: g.body.id, invested_amount: 1,
+      current_value: null, quantity: null, debit_bank_id: null, start_date: '2026-01-01', maturity_date: null, indexer: null,
+      rate: null, liquidity: null, liquidity_days: null, risk: null, tax_exempt: false, ticker: null, auto_quote: false, notes: null,
+    })).status, 404, 'meta de outro usuário');
+    const linked = await a.patch(`/investments/${investmentId}`, { goal_id: g.body.id });
+    assert.equal(linked.body.investments[0].goal_id, g.body.id);
+
+    assert.equal((await a.put('/investment-targets', { targets: [{ type: 'stocks', percent: 60 }, { type: 'fixed_income', percent: 50 }] })).status, 400);
+    assert.equal((await a.put('/investment-targets', { targets: [{ type: 'stocks', percent: 10 }, { type: 'stocks', percent: 10 }] })).status, 400);
+    const t = await a.put('/investment-targets', { targets: [{ type: 'stocks', percent: 30 }, { type: 'fixed_income', percent: 70 }, { type: 'crypto', percent: 0 }] });
+    assert.equal(t.status, 200);
+    assert.equal(t.body.length, 2);
+
+    const boot = (await a.get('/bootstrap')).body;
+    assert.equal(boot.investments.length, 2);
+    assert.equal(boot.investment_goals.length, 1);
+    assert.equal(boot.investment_targets.length, 2);
+    assert.equal(boot.investment_movements.length, 2, 'aportes iniciais (os excluídos somem)');
+    assert.ok(boot.investment_valuations.length >= 2);
+    assert.equal((await b.get('/bootstrap')).body.investments.length, 0);
+    assert.equal((await a.patch(`/investments/${investmentId}`, { active: false })).body.investments[0].active, false);
+  });
+
   it('sincroniza Open Finance (Pluggy simulado): importa, deduplica e concilia', async () => {
     const realFetch = globalThis.fetch;
     const tx = [
@@ -269,6 +394,9 @@ describe('API', () => {
       if (url.includes('/items/')) return json({ id: 'item-123456', status: 'UPDATED', consentExpiresAt: '2027-12-01T00:00:00Z' });
       if (url.includes('/accounts')) return json({ results: [{ id: 'acc-bank', itemId: 'item-123456', type: 'BANK', subtype: 'CHECKING_ACCOUNT', name: 'Conta', balance: 4784.5 }] });
       if (url.includes('/v2/transactions')) return json({ results: tx, next: null });
+      if (url.includes('/investments')) {
+        return json({ results: [{ id: 'pinv-1', type: 'FIXED_INCOME', subtype: 'LCI', name: 'LCI Banco Y', balance: 2100, amountOriginal: 2000, date: '2026-01-05T00:00:00Z', dueDate: '2028-01-05T00:00:00Z', rate: 95, rateType: 'CDI', issuer: 'Banco Y', status: 'ACTIVE' }] });
+      }
       return new Response('{}', { status: 404 });
     }) as typeof fetch;
     try {
@@ -288,12 +416,20 @@ describe('API', () => {
       assert.equal(s1.body.reconciled, 1); // PIX de 600 um dia após o vencimento → parcela 1
       const s2 = await a.post('/integrations/pluggy/sync');
       assert.equal(s2.body.imported, 0, 'não duplica');
+      assert.equal(s1.body.investments, 1, 'importa a aplicação do banco');
+      assert.equal(s2.body.investments, 0, 'não duplica aplicação');
 
       const boot = (await a.get('/bootstrap')).body;
       assert.equal(boot.banks[0].current_balance, 4784.5, 'saldo vem do banco');
       const pix = boot.bank_transactions.find((t: { description: string }) => t.description === 'PIX Notebook');
       assert.equal(pix.source, 'pluggy');
       assert.ok(pix.expense_installment_id, 'conciliada com a parcela pendente');
+      const lci = boot.investments.find((i: { imported: boolean }) => i.imported);
+      assert.equal(lci.type, 'fixed_income');
+      assert.equal(lci.tax_exempt, true);
+      assert.equal(lci.indexer, 'cdi');
+      assert.equal(lci.invested_amount, 2000);
+      assert.equal(lci.current_value, 2100);
     } finally {
       globalThis.fetch = realFetch;
     }

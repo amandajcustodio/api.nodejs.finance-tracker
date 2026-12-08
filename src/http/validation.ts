@@ -14,4 +14,21 @@ export const day = z.number().int().min(1).max(31);
 export const entryType = z.enum(['one_time', 'installment', 'fixed']);
 export const frequency = z.enum(['monthly', 'bimonthly', 'quarterly', 'semiannually', 'annually']);
 export const scope = z.enum(['current', 'current_and_next', 'current_and_previous', 'all']);
+export const investmentType = z.enum([
+  'fixed_income',
+  'treasury',
+  'stocks',
+  'reits',
+  'funds',
+  'crypto',
+  'pension',
+  'savings',
+  'other',
+]);
+export const investmentIndexer = z.enum(['cdi', 'selic', 'ipca', 'prefixed']);
+export const investmentLiquidity = z.enum(['daily', 'd_plus', 'at_maturity']);
+export const investmentRisk = z.enum(['low', 'medium', 'high']);
+export const investmentMovementType = z.enum(['contribution', 'withdrawal', 'income']);
+/** Quantidade de cotas/ações/moedas (até 8 casas decimais). */
+export const quantity = z.number().finite().positive('deve ser maior que zero').max(1e15);
 export const notes = z.string().trim().max(2000).nullable();

@@ -44,6 +44,26 @@ export interface PluggyTransaction {
   creditCardMetadata?: { installmentNumber?: number; totalInstallments?: number; purchaseDate?: string } | null;
 }
 
+/** Investimento no Open Finance (GET /investments?itemId=). Campos ausentes variam por instituição. */
+export interface PluggyInvestment {
+  id: string;
+  itemId?: string;
+  type: 'MUTUAL_FUND' | 'EQUITY' | 'SECURITY' | 'FIXED_INCOME' | 'ETF' | 'COE' | 'OTHER' | string;
+  subtype?: string | null;
+  name: string;
+  code?: string | null; // ticker, quando houver
+  balance?: number | null; // valor bruto atual
+  amount?: number | null;
+  amountOriginal?: number | null; // valor aplicado
+  quantity?: number | null;
+  date?: string | null;
+  dueDate?: string | null;
+  rate?: number | null;
+  rateType?: string | null; // ex.: CDI, IPCA, SELIC, PRE_FIXADO
+  issuer?: string | null;
+  status?: 'ACTIVE' | 'PENDING' | 'TOTAL_WITHDRAWAL' | string | null;
+}
+
 // Cache do apiKey (válido por 2h) por clientId, durante a vida da instância serverless.
 const keyCache = new Map<string, { key: string; expires: number }>();
 
@@ -98,6 +118,13 @@ export class PluggyClient {
   async getAccounts(itemId: string): Promise<PluggyAccount[]> {
     const data = await this.get<{ results?: PluggyAccount[] } | PluggyAccount[]>(
       `/accounts?itemId=${encodeURIComponent(itemId)}`,
+    );
+    return Array.isArray(data) ? data : (data.results ?? []);
+  }
+
+  async getInvestments(itemId: string): Promise<PluggyInvestment[]> {
+    const data = await this.get<{ results?: PluggyInvestment[] } | PluggyInvestment[]>(
+      `/investments?itemId=${encodeURIComponent(itemId)}&pageSize=500`,
     );
     return Array.isArray(data) ? data : (data.results ?? []);
   }

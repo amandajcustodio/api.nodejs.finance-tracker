@@ -1,5 +1,5 @@
 /**
- * Sincronização Open Finance (Meu Pluggy) → FinanceFlow.
+ * Sincronização Open Finance (Meu Pluggy) → Finance Tracker.
  *
  * Contas BANK vinculadas a um banco:
  *   - cada transação POSTED vira uma bank_transaction (source 'pluggy'), sem duplicar
@@ -9,6 +9,10 @@
  *   - se houver exatamente UMA parcela pendente com o mesmo valor e vencimento em ±5 dias,
  *     ela é marcada como paga/recebida automaticamente (conciliação);
  *   - o current_balance do banco passa a ser o saldo informado pelo banco.
+ * Investimentos (GET /investments):
+ *   - cada aplicação vira um investimento (sem banco vinculado — o dinheiro já está aplicado),
+ *     identificado pelo id do Pluggy; nas próximas sincronizações só o valor atual é atualizado;
+ *   - aplicações resgatadas por completo no banco são encerradas aqui.
  * Contas CREDIT vinculadas a um cartão:
  *   - cada compra vira uma despesa one_time no cartão, categoria "Importado", com vencimento
  *     na data da fatura (calculada pelos dias de fechamento/vencimento do cartão).
@@ -24,18 +28,21 @@ import {
   expenses,
   incomeInstallments,
   incomes,
+  investments,
   pluggyIntegrations,
 } from '../db/schema.js';
 import { decrypt } from '../lib/crypto.js';
 import { addMonths, money, todayBR } from '../lib/finance.js';
 import { payExpenseInstallment, receiveIncomeInstallment } from './settlement.js';
-import { PluggyClient, type PluggyAccount, type PluggyTransaction } from './pluggy-client.js';
+import { PluggyClient, type PluggyAccount, type PluggyInvestment, type PluggyTransaction } from './pluggy-client.js';
+import { addMovement, setCurrentValue } from './portfolio.js';
 
 export interface SyncSummary {
   accounts: number;
   imported: number;
   reconciled: number;
   card_expenses: number;
+  investments: number;
   errors: string[];
 }
 
@@ -53,7 +60,7 @@ export async function pluggyClientFor(userId: string) {
 }
 
 export async function syncUser(userId: string): Promise<SyncSummary> {
-  const summary: SyncSummary = { accounts: 0, imported: 0, reconciled: 0, card_expenses: 0, errors: [] };
+  const summary: SyncSummary = { accounts: 0, imported: 0, reconciled: 0, card_expenses: 0, investments: 0, errors: [] };
   const found = await pluggyClientFor(userId);
   if (!found) return summary;
   const { cfg, client } = found;
@@ -79,6 +86,11 @@ export async function syncUser(userId: string): Promise<SyncSummary> {
         summary.accounts++;
         if (acc.type === 'BANK') await syncBankAccount(userId, client, acc, from, to, summary);
         else if (acc.type === 'CREDIT') await syncCardAccount(userId, client, acc, from, to, summary);
+      }
+      try {
+        for (const inv of await client.getInvestments(itemId)) await syncInvestment(userId, inv, summary);
+      } catch (err) {
+        summary.errors.push(`Investimentos da conexão ${itemId}: ${(err as Error).message}`.slice(0, 200));
       }
     } catch (err) {
       summary.errors.push(`Conexão ${itemId}: ${(err as Error).message}`.slice(0, 200));
@@ -301,4 +313,104 @@ async function importedCategoryId(userId: string): Promise<string> {
     .onConflictDoNothing()
     .returning({ id: categories.id });
   return created?.id ?? importedCategoryId(userId);
+}
+
+// ─── Investimentos ──────────────────────────────────────────────────────────
+type InvestmentKind = (typeof investments.$inferInsert)['type'];
+
+/** Converte tipo/subtipo do Open Finance para os tipos do app. */
+export function mapPluggyInvestment(inv: Pick<PluggyInvestment, 'type' | 'subtype' | 'name'>): {
+  type: InvestmentKind;
+  taxExempt: boolean;
+} {
+  const sub = (inv.subtype ?? '').toUpperCase();
+  const name = inv.name.toUpperCase();
+  const exempt = /^(LCI|LCA|CRI|CRA)$/.test(sub) || /\b(LCI|LCA|CRI|CRA)\b/.test(name);
+  if (sub.includes('TREASURY') || /TESOURO/.test(name)) return { type: 'treasury', taxExempt: false };
+  if (sub.includes('PENSION') || /\b(PGBL|VGBL)\b/.test(name) || /PREVID/.test(name)) return { type: 'pension', taxExempt: false };
+  if (sub.includes('REAL_ESTATE') || /\bFII\b/.test(name)) return { type: 'reits', taxExempt: true };
+  switch (inv.type) {
+    case 'FIXED_INCOME':
+    case 'SECURITY':
+      return { type: 'fixed_income', taxExempt: exempt };
+    case 'MUTUAL_FUND':
+      return { type: 'funds', taxExempt: false };
+    case 'EQUITY':
+    case 'ETF':
+      return { type: 'stocks', taxExempt: false };
+    default:
+      return { type: 'other', taxExempt: false };
+  }
+}
+
+function mapIndexer(rateType?: string | null): 'cdi' | 'selic' | 'ipca' | 'prefixed' | null {
+  const t = (rateType ?? '').toUpperCase();
+  if (t.includes('CDI') || t.includes('DI')) return 'cdi';
+  if (t.includes('SELIC')) return 'selic';
+  if (t.includes('IPCA')) return 'ipca';
+  if (t.includes('PRE')) return 'prefixed';
+  return null;
+}
+
+async function syncInvestment(userId: string, p: PluggyInvestment, summary: SyncSummary) {
+  const current = Math.max(0, Number(p.balance ?? p.amount ?? 0));
+  const invested = Math.max(0, Number(p.amountOriginal ?? p.amount ?? p.balance ?? 0));
+  const [existing] = await db()
+    .select()
+    .from(investments)
+    .where(and(eq(investments.user_id, userId), eq(investments.external_id, p.id)));
+
+  if (existing) {
+    if (p.status === 'TOTAL_WITHDRAWAL' || current === 0) {
+      if (existing.active) {
+        await db().update(investments).set({ active: false, updated_at: new Date() }).where(eq(investments.id, existing.id));
+      }
+      return;
+    }
+    if (money(current) !== existing.current_value) {
+      await setCurrentValue(db(), existing, current, 'pluggy');
+      summary.investments++;
+    }
+    return;
+  }
+
+  if (p.status === 'TOTAL_WITHDRAWAL' || invested < 0.01) return;
+  const { type, taxExempt } = mapPluggyInvestment(p);
+  const start = p.date ? toBrazilDate(p.date) : todayBR();
+  const maturity = p.dueDate ? toBrazilDate(p.dueDate) : null;
+  await db().transaction(async (tx) => {
+    const [created] = await tx
+      .insert(investments)
+      .values({
+        user_id: userId,
+        name: p.name.slice(0, 140),
+        type,
+        institution_name: p.issuer?.slice(0, 80) ?? null,
+        invested_amount: '0',
+        current_value: '0',
+        start_date: start,
+        maturity_date: maturity && maturity >= start ? maturity : null,
+        indexer: mapIndexer(p.rateType),
+        rate: p.rate !== null && p.rate !== undefined && Number.isFinite(p.rate) ? Number(p.rate).toFixed(4) : null,
+        tax_exempt: taxExempt,
+        ticker: p.code && /^[A-Za-z0-9.\-]{1,20}$/.test(p.code) ? p.code.toUpperCase() : null,
+        notes: 'Importado automaticamente via Open Finance.',
+        external_id: p.id,
+      })
+      .onConflictDoNothing()
+      .returning();
+    if (!created) return;
+    await addMovement(tx, userId, created.id, {
+      type: 'contribution',
+      date: start,
+      amount: invested,
+      quantity: p.quantity && p.quantity > 0 ? p.quantity : null,
+      notes: 'Saldo aplicado na importação',
+    });
+    if (Math.round(current * 100) !== Math.round(invested * 100)) {
+      const [fresh] = await tx.select().from(investments).where(eq(investments.id, created.id));
+      await setCurrentValue(tx, fresh, current, 'pluggy');
+    }
+    summary.investments++;
+  });
 }

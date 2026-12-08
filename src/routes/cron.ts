@@ -1,18 +1,21 @@
 /**
  * Rotina diária (Vercel Cron, 08:00 de Brasília):
  *  1. Sincroniza o Open Finance de quem configurou o Meu Pluggy.
- *  2. Envia um resumo push com o que vence hoje, amanhã e o que está atrasado.
+ *  2. Atualiza as cotações dos investimentos com cotação automática.
+ *  3. Avisa sobre investimentos que vencem em 7 dias ou hoje.
+ *  4. Envia um resumo push com o que vence hoje, amanhã e o que está atrasado.
  */
-import { and, eq, isNull, lte, sql } from 'drizzle-orm';
+import { and, eq, inArray, isNull, lte, sql } from 'drizzle-orm';
 import { Hono } from 'hono';
 import { db } from '../db/client.js';
-import { expenseInstallments, expenses, incomeInstallments, incomes, pluggyIntegrations, users } from '../db/schema.js';
+import { expenseInstallments, expenses, incomeInstallments, incomes, investments, pluggyIntegrations, users } from '../db/schema.js';
 import { env } from '../env.js';
 import { safeEqual } from '../lib/crypto.js';
 import { HttpError } from '../lib/errors.js';
 import { todayBR } from '../lib/finance.js';
 import { claimNotification, releaseNotification, sendToUser } from '../services/notifications.js';
 import { syncUser } from '../services/pluggy-sync.js';
+import { refreshQuotes } from '../services/quotes.js';
 
 const brl = (v: number) => v.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
 
@@ -23,7 +26,7 @@ export const cronRoutes = new Hono().get('/daily', async (c) => {
 
   const today = todayBR();
   const tomorrow = todayBR(1);
-  const report = { synced: 0, notified: 0, errors: 0 };
+  const report = { synced: 0, quoted: 0, notified: 0, errors: 0 };
 
   // 1) Open Finance
   const integrations = await db().select({ user_id: pluggyIntegrations.user_id }).from(pluggyIntegrations);
@@ -45,7 +48,47 @@ export const cronRoutes = new Hono().get('/daily', async (c) => {
     }
   }
 
-  // 2) Vencimentos
+  // 2) Cotações automáticas
+  const quoteUsers = await db()
+    .selectDistinct({ user_id: investments.user_id })
+    .from(investments)
+    .where(and(eq(investments.active, true), eq(investments.auto_quote, true)));
+  for (const { user_id } of quoteUsers) {
+    try {
+      const q = await refreshQuotes(user_id);
+      report.quoted += q.updated;
+      if (q.errors.length) report.errors++;
+    } catch {
+      report.errors++;
+    }
+  }
+
+  // 3) Vencimento de investimentos (7 dias antes e no dia)
+  const in7 = todayBR(7);
+  const maturing = await db()
+    .select({ id: investments.id, user_id: investments.user_id, name: investments.name, date: investments.maturity_date, value: investments.current_value })
+    .from(investments)
+    .where(and(eq(investments.active, true), inArray(investments.maturity_date, [today, in7])));
+  for (const m of maturing) {
+    const days = m.date === today ? 0 : 7;
+    const key = `maturity:${m.id}:${m.date}:${days}`;
+    if (!(await claimNotification(m.user_id, key))) continue;
+    try {
+      const sent = await sendToUser(m.user_id, {
+        title: days ? 'Investimento vence em 7 dias' : 'Investimento vence hoje',
+        body: `${m.name} · ${brl(Number(m.value))}. Decida se vai resgatar ou reinvestir.`,
+        url: `/investments/${m.id}`,
+        tag: `maturity-${m.id}`,
+      });
+      if (sent) report.notified++;
+      else await releaseNotification(m.user_id, key);
+    } catch {
+      await releaseNotification(m.user_id, key);
+      report.errors++;
+    }
+  }
+
+  // 4) Vencimentos
   const activeUsers = await db()
     .select({ id: users.id })
     .from(users)
