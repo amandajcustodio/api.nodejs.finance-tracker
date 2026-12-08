@@ -21,7 +21,13 @@ const schema = await import('../src/db/schema.js');
 const { hashPassword } = await import('../src/auth/password.js');
 const { app } = await import('../src/app.js');
 const { invoiceDueDate } = await import('../src/services/pluggy-sync.js');
-const { generateInstallments } = await import('../src/lib/finance.js');
+const { generateInstallments, todayBR } = await import('../src/lib/finance.js');
+
+// A parcela 1 vence 30 dias atrás. Assim o PIX simulado no teste do Pluggy fica longe da
+// movimentação manual de hoje (criada ao marcar a parcela 2 como paga) e o teste não depende da data.
+const firstDueDate = todayBR(-30);
+const daysAfterFirstDue = (n: number) =>
+  new Date(Date.parse(`${firstDueDate}T15:00:00Z`) + n * 86_400_000).toISOString();
 
 const pg = new PGlite();
 const testDb = drizzle(pg, { schema });
@@ -155,7 +161,7 @@ describe('API', () => {
   it('cria despesa parcelada com parcelas geradas no servidor', async () => {
     const r = await a.post('/expenses', {
       name: 'Notebook', category_id: expenseCategory, type: 'installment', total_amount: 6000,
-      first_due_date: '2026-12-10', installment_count: 10, frequency: null, credit_card_id: null, notes: null,
+      first_due_date: firstDueDate, installment_count: 10, frequency: null, credit_card_id: null, notes: null,
     });
     assert.equal(r.status, 201);
     expenseId = r.body.expense.id;
@@ -241,9 +247,9 @@ describe('API', () => {
   it('sincroniza Open Finance (Pluggy simulado): importa, deduplica e concilia', async () => {
     const realFetch = globalThis.fetch;
     const tx = [
-      { id: 'tx-1', accountId: 'acc-bank', description: 'PIX Notebook', date: '2026-12-11T15:00:00Z', amount: -600, type: 'DEBIT', status: 'POSTED' },
-      { id: 'tx-2', accountId: 'acc-bank', description: 'Padaria', date: '2026-12-12T15:00:00Z', amount: -15.5, type: 'DEBIT', status: 'POSTED' },
-      { id: 'tx-3', accountId: 'acc-bank', description: 'Pendente', date: '2026-12-12T15:00:00Z', amount: -1, type: 'DEBIT', status: 'PENDING' },
+      { id: 'tx-1', accountId: 'acc-bank', description: 'PIX Notebook', date: daysAfterFirstDue(1), amount: -600, type: 'DEBIT', status: 'POSTED' },
+      { id: 'tx-2', accountId: 'acc-bank', description: 'Padaria', date: daysAfterFirstDue(2), amount: -15.5, type: 'DEBIT', status: 'POSTED' },
+      { id: 'tx-3', accountId: 'acc-bank', description: 'Pendente', date: daysAfterFirstDue(2), amount: -1, type: 'DEBIT', status: 'PENDING' },
     ];
     globalThis.fetch = (async (input: string | URL) => {
       const url = String(input);
@@ -268,7 +274,7 @@ describe('API', () => {
 
       const s1 = await a.post('/integrations/pluggy/sync');
       assert.equal(s1.body.imported, 2);
-      assert.equal(s1.body.reconciled, 1); // PIX de 600 em 11/12 → parcela 1 (vence 10/12)
+      assert.equal(s1.body.reconciled, 1); // PIX de 600 um dia após o vencimento → parcela 1
       const s2 = await a.post('/integrations/pluggy/sync');
       assert.equal(s2.body.imported, 0, 'não duplica');
 
