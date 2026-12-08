@@ -333,4 +333,30 @@ describe('API', () => {
     const r = await c.post('/auth/login', { email: 'alvo@teste.com', password: 'SenhaForte123' });
     assert.equal(r.status, 429);
   });
+
+  it('cadastra novo usuário, já logado e com categorias padrão', async () => {
+    const c = new Client();
+    const r = await c.post('/auth/register', { name: 'Nova Pessoa', email: ' Nova@Teste.com ', password: 'Nov@Senha1' });
+    assert.equal(r.status, 201);
+    assert.equal(r.body.email, 'nova@teste.com');
+    assert.equal(r.body.password_hash, undefined);
+    assert.ok(c.jar.has('ff_at') && c.jar.has('ff_rt'), 'já entra logado');
+    const boot = (await c.get('/bootstrap')).body;
+    assert.equal(boot.categories.length, 12);
+    assert.equal(boot.banks.length, 0, 'não vê dados de outros usuários');
+    assert.equal((await new Client().post('/auth/login', { email: 'nova@teste.com', password: 'Nov@Senha1' })).status, 200);
+  });
+
+  it('cadastro valida senha, e-mail, campos extras e e-mail repetido', async () => {
+    const c = new Client();
+    const base = { name: 'Fulana', email: 'fulana@teste.com', password: 'Fulan@123' };
+    const weak = await c.post('/auth/register', { ...base, password: 'fraca' });
+    assert.equal(weak.status, 400);
+    assert.match(weak.body.message, /maiúscula/);
+    assert.equal((await c.post('/auth/register', { ...base, email: 'nao-e-email' })).status, 400);
+    assert.equal((await c.post('/auth/register', { ...base, name: '  ' })).status, 400);
+    assert.equal((await c.post('/auth/register', { ...base, active: true })).status, 400);
+    assert.equal((await c.post('/auth/register', { ...base, email: 'AMANDA@teste.com' })).status, 409);
+    assert.equal(c.jar.size, 0, 'cadastro recusado não cria sessão');
+  });
 });
