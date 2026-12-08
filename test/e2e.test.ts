@@ -20,8 +20,8 @@ const { setDbForTests } = await import('../src/db/client.js');
 const schema = await import('../src/db/schema.js');
 const { hashPassword } = await import('../src/auth/password.js');
 const { app } = await import('../src/app.js');
-const { vencimentoFatura } = await import('../src/services/pluggy-sync.js');
-const { gerarParcelas } = await import('../src/lib/finance.js');
+const { invoiceDueDate } = await import('../src/services/pluggy-sync.js');
+const { generateInstallments } = await import('../src/lib/finance.js');
 
 const pg = new PGlite();
 const testDb = drizzle(pg, { schema });
@@ -57,10 +57,10 @@ class Client {
   del = (p: string, b?: unknown) => this.req('DELETE', p, b);
 }
 
-async function createUser(email: string, senha = 'SenhaForte123') {
+async function createUser(email: string, password = 'SenhaForte123') {
   const [u] = await testDb
-    .insert(schema.usuario)
-    .values({ nome: email.split('@')[0], email, senha: await hashPassword(senha) })
+    .insert(schema.users)
+    .values({ name: email.split('@')[0], email, password_hash: await hashPassword(password) })
     .returning();
   return u;
 }
@@ -80,15 +80,15 @@ after(() => pg.close());
 
 describe('regras financeiras', () => {
   it('divide parcelas em centavos sem perder valor', () => {
-    const p = gerarParcelas({ tipo: 'PARCELADA', valorTotal: 100, qtdParcelas: 3, primeiroVencimento: '2026-01-31', periodicidade: null });
-    assert.deepEqual(p.map((x) => x.valor), ['33.33', '33.33', '33.34']);
-    assert.deepEqual(p.map((x) => x.data_vencimento), ['2026-01-31', '2026-02-28', '2026-03-31']);
+    const p = generateInstallments({ type: 'installment', totalAmount: 100, installmentCount: 3, firstDueDate: '2026-01-31', frequency: null });
+    assert.deepEqual(p.map((x) => x.amount), ['33.33', '33.33', '33.34']);
+    assert.deepEqual(p.map((x) => x.due_date), ['2026-01-31', '2026-02-28', '2026-03-31']);
   });
   it('calcula vencimento da fatura', () => {
-    assert.equal(vencimentoFatura('2026-03-05', 10, 17), '2026-03-17'); // antes do fechamento
-    assert.equal(vencimentoFatura('2026-03-12', 10, 17), '2026-04-17'); // depois do fechamento
-    assert.equal(vencimentoFatura('2026-03-26', 28, 5), '2026-04-05'); // vence no mês seguinte ao fechamento
-    assert.equal(vencimentoFatura('2026-03-26', null, null), '2026-03-26');
+    assert.equal(invoiceDueDate('2026-03-05', 10, 17), '2026-03-17'); // antes do fechamento
+    assert.equal(invoiceDueDate('2026-03-12', 10, 17), '2026-04-17'); // depois do fechamento
+    assert.equal(invoiceDueDate('2026-03-26', 28, 5), '2026-04-05'); // vence no mês seguinte ao fechamento
+    assert.equal(invoiceDueDate('2026-03-26', null, null), '2026-03-26');
   });
 });
 
@@ -96,10 +96,10 @@ describe('API', () => {
   const a = new Client();
   const b = new Client();
   let bankId = '';
-  let catDespesa = '';
-  let catReceita = '';
+  let expenseCategory = '';
+  let incomeCategory = '';
   let expenseId = '';
-  let parcelas: { id: string; amount: number; status: string }[] = [];
+  let installments: { id: string; amount: number; status: string }[] = [];
 
   it('rejeita login inválido sem revelar se o e-mail existe', async () => {
     const r1 = await a.post('/auth/login', { email: 'naoexiste@teste.com', password: 'x' });
@@ -110,73 +110,73 @@ describe('API', () => {
   });
 
   it('exige autenticação', async () => {
-    assert.equal((await new Client().get('/bancos')).status, 401);
+    assert.equal((await new Client().get('/banks')).status, 401);
   });
 
   it('faz login e define cookies httpOnly', async () => {
     const r = await a.post('/auth/login', { email: 'AMANDA@teste.com', password: 'SenhaForte123' });
     assert.equal(r.status, 200);
     assert.equal(r.body.email, 'amanda@teste.com');
-    assert.equal(r.body.senha, undefined);
+    assert.equal(r.body.password_hash, undefined);
     assert.ok(a.jar.has('ff_at') && a.jar.has('ff_rt'));
     assert.equal((await b.post('/auth/login', { email: 'outra@teste.com', password: 'SenhaForte123' })).status, 200);
   });
 
   it('bloqueia requisição sem header anti-CSRF ou de outra origem', async () => {
-    assert.equal((await a.req('POST', '/bancos', { name: 'X', initial_balance: 0 }, { 'x-requested-with': '' })).status, 403);
-    assert.equal((await a.req('POST', '/bancos', { name: 'X', initial_balance: 0 }, { origin: 'https://evil.com' })).status, 403);
+    assert.equal((await a.req('POST', '/banks', { name: 'X', initial_balance: 0 }, { 'x-requested-with': '' })).status, 403);
+    assert.equal((await a.req('POST', '/banks', { name: 'X', initial_balance: 0 }, { origin: 'https://evil.com' })).status, 403);
   });
 
   it('valida entrada e rejeita campos desconhecidos', async () => {
-    assert.equal((await a.post('/bancos', { name: '', initial_balance: 0 })).status, 400);
-    assert.equal((await a.post('/bancos', { name: 'X', initial_balance: 0, usuario_id: 'hack' })).status, 400);
+    assert.equal((await a.post('/banks', { name: '', initial_balance: 0 })).status, 400);
+    assert.equal((await a.post('/banks', { name: 'X', initial_balance: 0, user_id: 'hack' })).status, 400);
   });
 
   it('cria banco e categorias', async () => {
-    const bank = await a.post('/bancos', { name: 'Nubank', initial_balance: 1000 });
+    const bank = await a.post('/banks', { name: 'Nubank', initial_balance: 1000 });
     assert.equal(bank.status, 201);
     assert.equal(bank.body.current_balance, 1000);
     bankId = bank.body.id;
-    catDespesa = (await a.post('/categorias', { name: 'Eletrônicos', type: 'expense' })).body.id;
-    catReceita = (await a.post('/categorias', { name: 'Salário', type: 'income' })).body.id;
-    assert.equal((await a.post('/categorias', { name: 'eletrônicos', type: 'expense' })).status, 409);
+    expenseCategory = (await a.post('/categories', { name: 'Eletrônicos', type: 'expense' })).body.id;
+    incomeCategory = (await a.post('/categories', { name: 'Salário', type: 'income' })).body.id;
+    assert.equal((await a.post('/categories', { name: 'eletrônicos', type: 'expense' })).status, 409);
   });
 
   it('isola dados entre usuários', async () => {
-    assert.equal((await b.patch(`/bancos/${bankId}`, { name: 'Roubado' })).status, 404);
-    assert.equal((await b.get('/bancos')).body.length, 0);
-    const r = await b.post('/despesas', {
-      name: 'X', category_id: catDespesa, type: 'one_time', total_amount: 10,
+    assert.equal((await b.patch(`/banks/${bankId}`, { name: 'Roubado' })).status, 404);
+    assert.equal((await b.get('/banks')).body.length, 0);
+    const r = await b.post('/expenses', {
+      name: 'X', category_id: expenseCategory, type: 'one_time', total_amount: 10,
       first_due_date: '2026-01-01', installment_count: 1, frequency: null, credit_card_id: null, notes: null,
     });
     assert.equal(r.status, 404);
   });
 
   it('cria despesa parcelada com parcelas geradas no servidor', async () => {
-    const r = await a.post('/despesas', {
-      name: 'Notebook', category_id: catDespesa, type: 'installment', total_amount: 6000,
+    const r = await a.post('/expenses', {
+      name: 'Notebook', category_id: expenseCategory, type: 'installment', total_amount: 6000,
       first_due_date: '2026-12-10', installment_count: 10, frequency: null, credit_card_id: null, notes: null,
     });
     assert.equal(r.status, 201);
     expenseId = r.body.expense.id;
-    parcelas = r.body.installments;
-    assert.equal(parcelas.length, 10);
-    assert.ok(parcelas.every((p) => p.amount === 600 && p.status === 'pending'));
-    assert.equal((await a.post('/despesas', { ...r.body.expense, category_id: catReceita })).status, 400);
+    installments = r.body.installments;
+    assert.equal(installments.length, 10);
+    assert.ok(installments.every((p) => p.amount === 600 && p.status === 'pending'));
+    assert.equal((await a.post('/expenses', { ...r.body.expense, category_id: incomeCategory })).status, 400);
   });
 
-  it('paga parcela: cria SAIDA e debita o saldo; não paga duas vezes', async () => {
-    const r = await a.post(`/despesas/parcelas/${parcelas[0].id}/pagar`, { payment_date: '2026-12-10', bank_id: bankId });
+  it('paga parcela: cria saída e debita o saldo; não paga duas vezes', async () => {
+    const r = await a.post(`/expenses/installments/${installments[0].id}/pay`, { payment_date: '2026-12-10', bank_id: bankId });
     assert.equal(r.status, 200);
     assert.equal(r.body.expense_installments[0].status, 'paid');
     assert.equal(r.body.bank_transactions[0].type, 'expense');
     assert.equal(r.body.banks[0].current_balance, 400);
-    assert.equal((await a.post(`/despesas/parcelas/${parcelas[0].id}/pagar`, { payment_date: '2026-12-10', bank_id: bankId })).status, 400);
-    assert.equal((await b.post(`/despesas/parcelas/${parcelas[1].id}/pagar`, { payment_date: '2026-12-10', bank_id: bankId })).status, 404);
+    assert.equal((await a.post(`/expenses/installments/${installments[0].id}/pay`, { payment_date: '2026-12-10', bank_id: bankId })).status, 400);
+    assert.equal((await b.post(`/expenses/installments/${installments[1].id}/pay`, { payment_date: '2026-12-10', bank_id: bankId })).status, 404);
   });
 
   it('estorna pagamento: remove movimentação e devolve saldo', async () => {
-    const r = await a.post(`/despesas/parcelas/${parcelas[0].id}/estornar`);
+    const r = await a.post(`/expenses/installments/${installments[0].id}/reverse`);
     assert.equal(r.status, 200);
     assert.equal(r.body.expense_installments[0].status, 'pending');
     assert.equal(r.body.banks[0].current_balance, 1000);
@@ -184,38 +184,38 @@ describe('API', () => {
   });
 
   it('edita parcela com escopo "atual e próximas" sem alterar a despesa mãe', async () => {
-    const r = await a.patch(`/despesas/parcelas/${parcelas[7].id}`, { amount: 550, due_date: '2027-07-15', scope: 'current_and_next' });
+    const r = await a.patch(`/expenses/installments/${installments[7].id}`, { amount: 550, due_date: '2027-07-15', scope: 'current_and_next' });
     assert.equal(r.status, 200);
     const changed = r.body.expense_installments as { installment_number: number; amount: number; due_date: string }[];
     assert.deepEqual(changed.map((p) => p.installment_number).sort((x, y) => x - y), [8, 9, 10]);
     assert.ok(changed.every((p) => p.amount === 550 && p.due_date.endsWith('-15')));
-    const all = (await a.get('/despesas/parcelas')).body as { amount: number }[];
+    const all = (await a.get('/expenses/installments')).body as { amount: number }[];
     assert.equal(all.filter((p) => p.amount === 600).length, 7);
-    const exp = (await a.get('/despesas')).body.find((e: { id: string }) => e.id === expenseId);
+    const exp = (await a.get('/expenses')).body.find((e: { id: string }) => e.id === expenseId);
     assert.equal(exp.total_amount, 6000);
   });
 
   it('marca como paga pela edição de status usando o banco informado', async () => {
-    const r = await a.patch(`/despesas/parcelas/${parcelas[1].id}`, { status: 'paid', bank_id: bankId, scope: 'current' });
+    const r = await a.patch(`/expenses/installments/${installments[1].id}`, { status: 'paid', bank_id: bankId, scope: 'current' });
     assert.equal(r.status, 200);
     assert.ok(r.body.expense_installments.some((p: { status: string }) => p.status === 'paid'));
     assert.equal(r.body.banks[0].current_balance, 400);
   });
 
   it('cancela parcela pendente', async () => {
-    const r = await a.post(`/despesas/parcelas/${parcelas[2].id}/cancelar`);
+    const r = await a.post(`/expenses/installments/${installments[2].id}/cancel`);
     assert.equal(r.body.expense_installments[0].status, 'canceled');
-    assert.equal((await a.post(`/despesas/parcelas/${parcelas[2].id}/cancelar`)).status, 400);
+    assert.equal((await a.post(`/expenses/installments/${installments[2].id}/cancel`)).status, 400);
   });
 
   it('receita fixa gera 24 ocorrências e recebimento credita o saldo', async () => {
-    const r = await a.post('/receitas', {
-      name: 'Salário', category_id: catReceita, type: 'fixed', total_amount: 5000,
+    const r = await a.post('/incomes', {
+      name: 'Salário', category_id: incomeCategory, type: 'fixed', total_amount: 5000,
       first_due_date: '2026-12-05', installment_count: 1, frequency: 'monthly', notes: null,
     });
     assert.equal(r.status, 201);
     assert.equal(r.body.installments.length, 24);
-    const rec = await a.post(`/receitas/parcelas/${r.body.installments[0].id}/receber`, { payment_date: '2026-12-05', bank_id: bankId });
+    const rec = await a.post(`/incomes/installments/${r.body.installments[0].id}/receive`, { payment_date: '2026-12-05', bank_id: bankId });
     assert.equal(rec.body.banks[0].current_balance, 5400);
     assert.equal(rec.body.bank_transactions[0].type, 'income');
   });
@@ -231,9 +231,9 @@ describe('API', () => {
   });
 
   it('cartão valida dias e isola banco de outro usuário', async () => {
-    assert.equal((await a.post('/cartoes', { nickname: 'Roxinho', number: 1234, limit: 5000, bank_id: bankId, closing_day: 32, due_day: 5 })).status, 400);
-    assert.equal((await b.post('/cartoes', { nickname: 'X', number: null, limit: null, bank_id: bankId, closing_day: 1, due_day: 5 })).status, 404);
-    const ok = await a.post('/cartoes', { nickname: 'Roxinho', number: 1234, limit: 5000, bank_id: bankId, closing_day: 3, due_day: 10 });
+    assert.equal((await a.post('/credit-cards', { nickname: 'Roxinho', number: 1234, limit: 5000, bank_id: bankId, closing_day: 32, due_day: 5 })).status, 400);
+    assert.equal((await b.post('/credit-cards', { nickname: 'X', number: null, limit: null, bank_id: bankId, closing_day: 1, due_day: 5 })).status, 404);
+    const ok = await a.post('/credit-cards', { nickname: 'Roxinho', number: 1234, limit: 5000, bank_id: bankId, closing_day: 3, due_day: 10 });
     assert.equal(ok.status, 201);
     assert.equal(ok.body.number, 1234);
   });
@@ -255,21 +255,21 @@ describe('API', () => {
       return new Response('{}', { status: 404 });
     }) as typeof fetch;
     try {
-      assert.equal((await a.put('/integracoes/pluggy', { client_id: 'client-123456', client_secret: 'secret-abcdef', item_ids: ['item-123456'] })).status, 204);
-      const status = await a.get('/integracoes/pluggy');
+      assert.equal((await a.put('/integrations/pluggy', { client_id: 'client-123456', client_secret: 'secret-abcdef', item_ids: ['item-123456'] })).status, 204);
+      const status = await a.get('/integrations/pluggy');
       assert.equal(status.body.configured, true);
       assert.equal(JSON.stringify(status.body).includes('secret-abcdef'), false);
-      const [row] = await testDb.select().from(schema.integracaoPluggy);
-      assert.ok(!row.client_secret_cifrado.includes('secret-abcdef'), 'segredo deve estar cifrado');
+      const [row] = await testDb.select().from(schema.pluggyIntegrations);
+      assert.ok(!row.client_secret_encrypted.includes('secret-abcdef'), 'segredo deve estar cifrado');
 
-      const contas = await a.get('/integracoes/pluggy/contas');
-      assert.equal(contas.body[0].linked_id, null);
-      assert.equal((await a.put('/integracoes/pluggy/contas/acc-bank', { type: 'bank', target_id: bankId })).status, 200);
+      const accounts = await a.get('/integrations/pluggy/accounts');
+      assert.equal(accounts.body[0].linked_id, null);
+      assert.equal((await a.put('/integrations/pluggy/accounts/acc-bank', { type: 'bank', target_id: bankId })).status, 200);
 
-      const s1 = await a.post('/integracoes/pluggy/sincronizar');
+      const s1 = await a.post('/integrations/pluggy/sync');
       assert.equal(s1.body.imported, 2);
       assert.equal(s1.body.reconciled, 1); // PIX de 600 em 11/12 → parcela 1 (vence 10/12)
-      const s2 = await a.post('/integracoes/pluggy/sincronizar');
+      const s2 = await a.post('/integrations/pluggy/sync');
       assert.equal(s2.body.imported, 0, 'não duplica');
 
       const boot = (await a.get('/bootstrap')).body;
@@ -283,8 +283,8 @@ describe('API', () => {
   });
 
   it('cron exige segredo', async () => {
-    assert.equal((await new Client().get('/cron/diario')).status, 401);
-    const ok = await new Client().req('GET', '/cron/diario', undefined, { authorization: `Bearer ${'c'.repeat(40)}` });
+    assert.equal((await new Client().get('/cron/daily')).status, 401);
+    const ok = await new Client().req('GET', '/cron/daily', undefined, { authorization: `Bearer ${'c'.repeat(40)}` });
     assert.equal(ok.status, 200);
   });
 
@@ -296,7 +296,7 @@ describe('API', () => {
     thief.jar.set('ff_rt', old);
     assert.equal((await thief.post('/auth/refresh')).status, 401);
     // reutilização derrubou todas as sessões, inclusive a legítima
-    assert.equal((await a.get('/bancos')).status, 401);
+    assert.equal((await a.get('/banks')).status, 401);
   });
 
   it('logout invalida a sessão no servidor imediatamente', async () => {
@@ -306,7 +306,7 @@ describe('API', () => {
     await c.post('/auth/logout');
     const attacker = new Client();
     attacker.jar.set('ff_at', stolenAccess);
-    assert.equal((await attacker.get('/bancos')).status, 401);
+    assert.equal((await attacker.get('/banks')).status, 401);
   });
 
   it('bloqueia a conta após 5 tentativas erradas', async () => {
