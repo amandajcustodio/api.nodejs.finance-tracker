@@ -1,8 +1,8 @@
 /**
- * Modelagem do banco — FinanceFlow.
+ * Modelagem do banco — Finance Tracker.
  *
  * Tabelas principais: users, banks, categories, credit_cards, expenses,
- * expense_installments, incomes, income_installments, bank_transactions.
+ * expense_installments, incomes, income_installments, bank_transactions, investments.
  * Tabelas de apoio para segurança e integrações:
  *   - sessions             → refresh tokens (rotacionados, guardados só como hash)
  *   - pluggy_integrations  → credenciais do Meu Pluggy (segredo cifrado AES-256-GCM)
@@ -40,6 +40,22 @@ export const incomeInstallmentStatus = pgEnum('income_installment_status', ['pen
 export const transactionType = pgEnum('transaction_type', ['income', 'expense']);
 export const transactionSource = pgEnum('transaction_source', ['manual', 'pluggy']);
 export const pushPlatform = pgEnum('push_platform', ['web', 'android']);
+export const investmentType = pgEnum('investment_type', [
+  'fixed_income', // CDB, LCI, LCA, debêntures
+  'treasury', // Tesouro Direto
+  'stocks', // ações e ETFs
+  'reits', // fundos imobiliários (FIIs)
+  'funds', // fundos de investimento
+  'crypto',
+  'pension', // previdência privada
+  'savings', // poupança
+  'other',
+]);
+export const investmentIndexer = pgEnum('investment_indexer', ['cdi', 'selic', 'ipca', 'prefixed']);
+export const investmentLiquidity = pgEnum('investment_liquidity', ['daily', 'd_plus', 'at_maturity']);
+export const investmentRisk = pgEnum('investment_risk', ['low', 'medium', 'high']);
+export const investmentMovementType = pgEnum('investment_movement_type', ['contribution', 'withdrawal', 'income']);
+export const valuationSource = pgEnum('valuation_source', ['manual', 'movement', 'quote', 'pluggy']);
 
 const money = (name: string) => numeric(name, { precision: 14, scale: 2 });
 const timestamps = {
@@ -259,6 +275,9 @@ export const bankTransactions = pgTable(
     income_installment_id: uuid('income_installment_id').references(() => incomeInstallments.id, {
       onDelete: 'set null',
     }),
+    investment_movement_id: uuid('investment_movement_id').references(() => investmentMovements.id, {
+      onDelete: 'set null',
+    }),
     type: transactionType('type').notNull(),
     amount: money('amount').notNull(),
     transaction_date: timestamp('transaction_date', { withTimezone: true }).notNull(),
@@ -275,6 +294,135 @@ export const bankTransactions = pgTable(
       'bank_transactions_single_installment_ck',
       sql`${t.expense_installment_id} is null or ${t.income_installment_id} is null`,
     ),
+  ],
+);
+
+// ─── Investments ────────────────────────────────────────────────────────────
+/** Metas de investimento (ex.: reserva de emergência). */
+export const investmentGoals = pgTable(
+  'investment_goals',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    user_id: uuid('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    name: varchar('name', { length: 80 }).notNull(),
+    target_amount: money('target_amount').notNull(),
+    target_date: date('target_date'),
+    active: boolean('active').notNull().default(true),
+    ...timestamps,
+  },
+  (t) => [index('investment_goals_user_idx').on(t.user_id), check('investment_goals_amount_ck', sql`${t.target_amount} > 0`)],
+);
+
+/**
+ * Aplicações. `invested_amount` (custo) e `current_value` são mantidos pelo servidor a partir
+ * dos movimentos e das atualizações de valor — nunca calculados pelo cliente.
+ * O vínculo com banco é opcional: `bank_id` aponta um banco cadastrado e `institution_name`
+ * guarda onde está quando não é um banco (corretora, exchange, carteira própria).
+ */
+export const investments = pgTable(
+  'investments',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    user_id: uuid('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    bank_id: uuid('bank_id').references(() => banks.id, { onDelete: 'set null' }),
+    institution_name: varchar('institution_name', { length: 80 }),
+    goal_id: uuid('goal_id').references(() => investmentGoals.id, { onDelete: 'set null' }),
+    name: varchar('name', { length: 140 }).notNull(),
+    type: investmentType('type').notNull(),
+    invested_amount: money('invested_amount').notNull(),
+    current_value: money('current_value').notNull(),
+    total_income: money('total_income').notNull().default('0'), // proventos recebidos
+    start_date: date('start_date').notNull(),
+    maturity_date: date('maturity_date'),
+    indexer: investmentIndexer('indexer'),
+    rate: numeric('rate', { precision: 8, scale: 4 }), // 110 (% do CDI), 6.5 (IPCA + 6,5%), 12 (prefixado)
+    liquidity: investmentLiquidity('liquidity'),
+    liquidity_days: smallint('liquidity_days'), // D+N quando liquidity = 'd_plus'
+    risk: investmentRisk('risk'),
+    tax_exempt: boolean('tax_exempt').notNull().default(false), // LCI, LCA, CRI, CRA…
+    ticker: varchar('ticker', { length: 20 }),
+    quantity: numeric('quantity', { precision: 24, scale: 8 }),
+    auto_quote: boolean('auto_quote').notNull().default(false),
+    last_quote_at: timestamp('last_quote_at', { withTimezone: true }),
+    notes: text('notes'),
+    active: boolean('active').notNull().default(true),
+    external_id: varchar('external_id', { length: 64 }), // investimento importado (Pluggy)
+    ...timestamps,
+  },
+  (t) => [
+    index('investments_user_idx').on(t.user_id),
+    uniqueIndex('investments_external_uq').on(t.user_id, t.external_id),
+    check('investments_invested_ck', sql`${t.invested_amount} >= 0`),
+    check('investments_current_ck', sql`${t.current_value} >= 0`),
+    check('investments_maturity_ck', sql`${t.maturity_date} is null or ${t.maturity_date} >= ${t.start_date}`),
+    check('investments_quantity_ck', sql`${t.quantity} is null or ${t.quantity} >= 0`),
+    check('investments_liquidity_days_ck', sql`${t.liquidity_days} is null or ${t.liquidity_days} between 0 and 3650`),
+  ],
+);
+
+/**
+ * Aportes, resgates e proventos. `cost_delta` e `value_delta` guardam exatamente o que o
+ * movimento alterou no investimento, para que excluí-lo desfaça a mesma quantia.
+ */
+export const investmentMovements = pgTable(
+  'investment_movements',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    investment_id: uuid('investment_id')
+      .notNull()
+      .references(() => investments.id, { onDelete: 'cascade' }),
+    bank_id: uuid('bank_id').references(() => banks.id, { onDelete: 'set null' }),
+    type: investmentMovementType('type').notNull(),
+    date: date('date').notNull(),
+    amount: money('amount').notNull(),
+    quantity: numeric('quantity', { precision: 24, scale: 8 }),
+    cost_delta: money('cost_delta').notNull().default('0'),
+    value_delta: money('value_delta').notNull().default('0'),
+    notes: varchar('notes', { length: 300 }),
+    ...timestamps,
+  },
+  (t) => [
+    index('investment_movements_inv_idx').on(t.investment_id, t.date),
+    check('investment_movements_amount_ck', sql`${t.amount} > 0`),
+  ],
+);
+
+/** Histórico do valor (um ponto por dia) para o gráfico de evolução. */
+export const investmentValuations = pgTable(
+  'investment_valuations',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    investment_id: uuid('investment_id')
+      .notNull()
+      .references(() => investments.id, { onDelete: 'cascade' }),
+    date: date('date').notNull(),
+    value: money('value').notNull(),
+    invested: money('invested').notNull(),
+    source: valuationSource('source').notNull().default('manual'),
+    created_at: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [uniqueIndex('investment_valuations_day_uq').on(t.investment_id, t.date)],
+);
+
+/** Alocação ideal da carteira: percentual desejado por tipo. */
+export const investmentTargets = pgTable(
+  'investment_targets',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    user_id: uuid('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    type: investmentType('type').notNull(),
+    percent: numeric('percent', { precision: 5, scale: 2 }).notNull(),
+    ...timestamps,
+  },
+  (t) => [
+    uniqueIndex('investment_targets_type_uq').on(t.user_id, t.type),
+    check('investment_targets_percent_ck', sql`${t.percent} between 0 and 100`),
   ],
 );
 

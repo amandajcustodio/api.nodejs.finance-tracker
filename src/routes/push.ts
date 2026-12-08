@@ -41,7 +41,7 @@ export const pushRoutes = new Hono<AppEnv>()
   })
   .post('/test', async (c) => {
     const sent = await sendToUser(c.get('userId'), {
-      title: 'FinanceFlow',
+      title: 'Finance Tracker',
       body: 'Notificações ativadas com sucesso! 🎉',
       url: '/dashboard',
       tag: 'test',

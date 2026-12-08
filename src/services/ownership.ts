@@ -6,6 +6,9 @@ import { and, eq } from 'drizzle-orm';
 import type { DbOrTx } from '../db/client.js';
 import {
   banks,
+  investmentGoals,
+  investmentMovements,
+  investments,
   categories,
   creditCards,
   expenseInstallments,
@@ -71,5 +74,33 @@ export async function ownedIncomeInstallment(tx: DbOrTx, userId: string, id: str
     .where(and(eq(incomeInstallments.id, id), eq(incomes.user_id, userId)));
   const [row] = lock ? await q.for('update', { of: incomeInstallments }) : await q;
   if (!row) throw notFound('Parcela');
+  return row;
+}
+
+export async function ownedInvestment(tx: DbOrTx, userId: string, id: string) {
+  const [row] = await tx
+    .select()
+    .from(investments)
+    .where(and(eq(investments.id, id), eq(investments.user_id, userId)));
+  if (!row) throw notFound('Investimento');
+  return row;
+}
+
+export async function ownedInvestmentMovement(tx: DbOrTx, userId: string, id: string) {
+  const [row] = await tx
+    .select({ movement: investmentMovements, investment: investments })
+    .from(investmentMovements)
+    .innerJoin(investments, eq(investments.id, investmentMovements.investment_id))
+    .where(and(eq(investmentMovements.id, id), eq(investments.user_id, userId)));
+  if (!row) throw notFound('Movimento');
+  return row;
+}
+
+export async function ownedGoal(tx: DbOrTx, userId: string, id: string) {
+  const [row] = await tx
+    .select()
+    .from(investmentGoals)
+    .where(and(eq(investmentGoals.id, id), eq(investmentGoals.user_id, userId)));
+  if (!row) throw notFound('Meta');
   return row;
 }

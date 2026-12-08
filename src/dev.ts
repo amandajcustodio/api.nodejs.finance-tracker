@@ -5,4 +5,4 @@ import { env } from './env.js';
 
 env(); // falha cedo se o .env estiver incompleto
 const port = Number(process.env['PORT'] ?? 3000);
-serve({ fetch: app.fetch, port }, () => console.log(`API FinanceFlow em http://localhost:${port}/api`));
+serve({ fetch: app.fetch, port }, () => console.log(`API Finance Tracker em http://localhost:${port}/api`));
