@@ -20,7 +20,7 @@ if (!values.name || !values.email) {
 }
 
 const rl = createInterface({ input: process.stdin, output: process.stdout });
-const password = await rl.question('Senha (mín. 10 caracteres, letras e números): ');
+const password = await rl.question('Senha (mín. 8 caracteres, com maiúscula, minúscula, número e símbolo): ');
 rl.close();
 const problem = passwordProblems(password);
 if (problem) {

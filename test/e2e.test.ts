@@ -18,7 +18,7 @@ process.env.CRON_SECRET = 'c'.repeat(40);
 
 const { setDbForTests } = await import('../src/db/client.js');
 const schema = await import('../src/db/schema.js');
-const { hashPassword } = await import('../src/auth/password.js');
+const { hashPassword, passwordProblems } = await import('../src/auth/password.js');
 const { app } = await import('../src/app.js');
 const { invoiceDueDate } = await import('../src/services/pluggy-sync.js');
 const { generateInstallments, todayBR } = await import('../src/lib/finance.js');
@@ -89,6 +89,17 @@ describe('regras financeiras', () => {
     const p = generateInstallments({ type: 'installment', totalAmount: 100, installmentCount: 3, firstDueDate: '2026-01-31', frequency: null });
     assert.deepEqual(p.map((x) => x.amount), ['33.33', '33.33', '33.34']);
     assert.deepEqual(p.map((x) => x.due_date), ['2026-01-31', '2026-02-28', '2026-03-31']);
+  });
+  it('exige senha com 8+ caracteres, maiúscula, minúscula, número e símbolo', () => {
+    assert.equal(passwordProblems('Senh@123'), null);
+    assert.equal(passwordProblems('Ação#2026'), null);
+    assert.match(passwordProblems('Sh@1')!, /8 caracteres/);
+    assert.match(passwordProblems('senh@123')!, /maiúscula/);
+    assert.match(passwordProblems('SENH@123')!, /minúscula/);
+    assert.match(passwordProblems('Senh@abc')!, /número/);
+    assert.match(passwordProblems('Senha123')!, /símbolo/);
+    assert.match(passwordProblems('Senha 123')!, /símbolo/); // espaço não conta como símbolo
+    assert.match(passwordProblems('a')!, /8 caracteres, uma letra maiúscula, um número, um símbolo/);
   });
   it('calcula vencimento da fatura', () => {
     assert.equal(invoiceDueDate('2026-03-05', 10, 17), '2026-03-17'); // antes do fechamento

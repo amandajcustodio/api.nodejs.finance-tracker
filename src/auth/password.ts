@@ -17,10 +17,17 @@ export async function verifyPassword(stored: string, plain: string): Promise<boo
 let dummy: Promise<string> | undefined;
 export const dummyHash = () => (dummy ??= hashPassword('senha-inexistente-para-tempo-constante'));
 
-/** Política de senha: mínimo 10 caracteres, com letras e números. */
+export const PASSWORD_MIN_LENGTH = 8;
+
+/** Política de senha: mínimo 8 caracteres, com maiúscula, minúscula, número e símbolo. */
 export function passwordProblems(plain: string): string | null {
-  if (plain.length < 10) return 'A senha deve ter pelo menos 10 caracteres.';
   if (plain.length > 128) return 'A senha deve ter no máximo 128 caracteres.';
-  if (!/[A-Za-z]/.test(plain) || !/\d/.test(plain)) return 'A senha deve conter letras e números.';
-  return null;
+  const missing = [
+    plain.length < PASSWORD_MIN_LENGTH && `pelo menos ${PASSWORD_MIN_LENGTH} caracteres`,
+    !/\p{Lu}/u.test(plain) && 'uma letra maiúscula',
+    !/\p{Ll}/u.test(plain) && 'uma letra minúscula',
+    !/\p{N}/u.test(plain) && 'um número',
+    !/[^\p{L}\p{N}\s]/u.test(plain) && 'um símbolo (ex.: ! @ # $ %)',
+  ].filter(Boolean);
+  return missing.length ? `A senha precisa ter ${missing.join(', ')}.` : null;
 }
