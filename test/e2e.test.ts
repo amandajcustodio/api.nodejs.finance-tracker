@@ -391,6 +391,34 @@ describe('API', () => {
     assert.equal((await a.patch(`/investments/${investmentId}`, { active: false })).body.investments[0].active, false);
   });
 
+  it('investimentos: FII cotado sem BRAPI_TOKEN (Yahoo de reserva)', async () => {
+    const realFetch = globalThis.fetch;
+    const r = await a.post('/investments', {
+      name: 'MXRF11', type: 'reits', bank_id: null, institution_name: 'Corretora', goal_id: null,
+      invested_amount: 1000, current_value: null, quantity: 100, debit_bank_id: null,
+      start_date: '2026-02-01', maturity_date: null, indexer: null, rate: null, liquidity: 'd_plus',
+      liquidity_days: 2, risk: 'medium', tax_exempt: true, ticker: 'mxrf11', auto_quote: true, notes: null,
+    });
+    assert.equal(r.status, 201);
+    globalThis.fetch = (async (input: string | URL) => {
+      const url = String(input);
+      if (url.includes('brapi.dev')) return new Response('{}', { status: 401 });
+      if (url.includes('yahoo.com') && url.includes('MXRF11.SA')) {
+        return new Response(JSON.stringify({ chart: { result: [{ meta: { regularMarketPrice: 10.5 } }] } }), { status: 200 });
+      }
+      if (url.includes('BTCBRL')) return new Response(JSON.stringify({ price: '400000.00' }), { status: 200 });
+      return new Response('{}', { status: 404 });
+    }) as typeof fetch;
+    try {
+      const q = await a.post('/investments/quotes');
+      assert.deepEqual(q.body.errors, []);
+      const fii = q.body.investments.find((i: { id: string }) => i.id === r.body.investments[0].id);
+      assert.equal(fii.current_value, 1050);
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+  });
+
   it('pessoas, eventos com despesas pendentes e metas com previsão', async () => {
     const amanda = await a.post('/holders', { name: 'Amanda' });
     assert.equal(amanda.status, 201);
