@@ -22,7 +22,7 @@
  *   - cada compra vira uma despesa one_time no cartão, categoria "Importado", com vencimento
  *     na data da fatura (calculada pelos dias de fechamento/vencimento do cartão).
  */
-import { and, asc, between, eq, isNotNull, isNull, sql } from 'drizzle-orm';
+import { and, asc, between, eq, inArray, isNotNull, isNull, sql } from 'drizzle-orm';
 import { db, type Tx } from '../db/client.js';
 import {
   bankTransactions,
@@ -36,7 +36,7 @@ import {
   investments,
   pluggyIntegrations,
 } from '../db/schema.js';
-import { decrypt } from '../lib/crypto.js';
+import { decrypt, sha256 } from '../lib/crypto.js';
 import { addMonths, money, todayBR } from '../lib/finance.js';
 import { payExpenseInstallment, receiveIncomeInstallment } from './settlement.js';
 import { PluggyClient, type PluggyAccount, type PluggyInvestment, type PluggyTransaction } from './pluggy-client.js';
@@ -101,13 +101,28 @@ async function syncIntegration(userId: string, { cfg, client }: Integration, sum
         errors.push(`Conexão ${item.connector?.name ?? itemId}: autorização expirada — renove no Meu Pluggy.`);
         continue;
       }
-      for (const acc of await client.getAccounts(itemId)) {
+      const accounts = await client.getAccounts(itemId);
+      for (const acc of accounts) {
         summary.accounts++;
         if (acc.type === 'BANK') await syncBankAccount(userId, client, acc, from, to, summary);
         else if (acc.type === 'CREDIT') await syncCardAccount(userId, client, acc, from, to, summary);
       }
+      // Investimentos ficam no banco da mesma conexão (a conta corrente vinculada no app).
+      const bankAccountIds = accounts.filter((a) => a.type === 'BANK').map((a) => a.id);
+      const [bank] = bankAccountIds.length
+        ? await db()
+            .select({ id: banks.id, holder_id: banks.holder_id })
+            .from(banks)
+            .where(and(eq(banks.user_id, userId), inArray(banks.pluggy_account_id, bankAccountIds)))
+            .limit(1)
+        : [];
+      const owner = {
+        bankId: bank?.id ?? null,
+        holderId: bank?.holder_id ?? cfg.holder_id,
+        institution: item.connector?.name?.slice(0, 80) ?? null,
+      };
       try {
-        for (const inv of await client.getInvestments(itemId)) await syncInvestment(userId, cfg.holder_id, inv, summary);
+        for (const inv of await client.getInvestments(itemId)) await syncInvestment(userId, owner, inv, summary);
       } catch (err) {
         errors.push(`Investimentos da conexão ${itemId}: ${(err as Error).message}`.slice(0, 200));
       }
@@ -404,44 +419,125 @@ async function syncCardAccount(
 
   // Compras (valor positivo). Pagamentos de fatura/estornos (negativos) são ignorados aqui.
   const purchases = (await client.getTransactions(acc.id, since, to)).filter((t) => t.amount >= 0.01);
-  if (!purchases.length) return;
-  const categoryId = await importedCategoryId(userId, 'expense');
-
-  for (const t of purchases) {
-    const inserted = await db().transaction(async (tx) => {
-      const [e] = await tx
-        .insert(expenses)
-        .values({
-          user_id: userId,
-          category_id: categoryId,
-          credit_card_id: card.id,
-          holder_id: card.holder_id,
-          name: purchaseName(t).slice(0, 140),
-          type: 'one_time',
-          total_amount: money(t.amount),
-          installment_count: 1,
-          notes: 'Importado automaticamente via Open Finance.',
-          external_id: t.id,
-        })
-        .onConflictDoNothing()
-        .returning();
-      if (!e) return false;
-      await tx.insert(expenseInstallments).values({
-        expense_id: e.id,
-        installment_number: 1,
-        amount: money(t.amount),
-        due_date: invoiceDueDate(toBrazilDate(t.date), card.closing_day, card.due_day),
+  if (purchases.length) {
+    const categoryId = await importedCategoryId(userId, 'expense');
+    for (const t of purchases) {
+      const plan = planCardPurchase(t, card.id, card.closing_day, card.due_day);
+      const inserted = await db().transaction(async (tx) => {
+        const [e] = await tx
+          .insert(expenses)
+          .values({
+            user_id: userId,
+            category_id: categoryId,
+            credit_card_id: card.id,
+            holder_id: card.holder_id,
+            name: plan.name.slice(0, 140),
+            type: plan.installments.length > 1 ? 'installment' : 'one_time',
+            total_amount: money(plan.total),
+            installment_count: plan.installments.length,
+            notes: 'Importado automaticamente via Open Finance.',
+            external_id: plan.externalId,
+          })
+          .onConflictDoNothing()
+          .returning();
+        if (!e) return false; // compra (ou outra parcela da mesma compra) já importada
+        await tx.insert(expenseInstallments).values(plan.installments.map((i) => ({ expense_id: e.id, ...i })));
+        return true;
       });
-      return true;
-    });
-    if (inserted) summary.card_expenses++;
+      if (inserted) summary.card_expenses++;
+    }
   }
+
+  // Faturas já vencidas: o pagamento sai da conta como "pagamento de fatura" (que não vira despesa),
+  // então as parcelas importadas daquele vencimento passam a constar como pagas.
+  await db()
+    .update(expenseInstallments)
+    .set({ status: 'paid', payment_date: sql`${expenseInstallments.due_date}`, updated_at: new Date() })
+    .where(
+      and(
+        eq(expenseInstallments.status, 'pending'),
+        sql`${expenseInstallments.due_date} < ${todayBR()}`,
+        sql`${expenseInstallments.expense_id} in (select ${expenses.id} from ${expenses} where ${expenses.credit_card_id} = ${card.id} and ${expenses.external_id} is not null)`,
+      ),
+    );
 }
 
-function purchaseName(t: PluggyTransaction): string {
-  const m = t.creditCardMetadata;
-  const base = t.description || 'Compra no cartão';
-  return m?.totalInstallments && m.totalInstallments > 1 ? `${base} (${m.installmentNumber}/${m.totalInstallments})` : base;
+/** Tira "PARC 02/10", "02/10", "PARCELA 2 DE 10"… da descrição para identificar a compra. */
+export function purchaseBaseName(description: string): string {
+  return (
+    (description || '')
+      .replace(/\b(PARC(ELA)?\.?\s*)?\d{1,2}\s*(\/|DE)\s*\d{1,2}\b/gi, '')
+      .replace(/\bPARC(ELA)?\b\.?/gi, '')
+      .replace(/\s{2,}/g, ' ')
+      .replace(/[\s\-–·]+$/, '')
+      .trim() || 'Compra no cartão'
+  );
+}
+
+export interface CardPurchasePlan {
+  externalId: string;
+  name: string;
+  total: number;
+  installments: {
+    installment_number: number;
+    amount: string;
+    due_date: string;
+    status: 'pending' | 'paid';
+    payment_date: string | null;
+  }[];
+}
+
+/**
+ * Monta a despesa de uma compra no cartão.
+ *  - À vista: uma parcela, na fatura da data da compra.
+ *  - Parcelada (n/N): todas as N parcelas, uma por fatura, inclusive as futuras.
+ *    Cada parcela que chega nos meses seguintes é a mesma compra (mesma chave) e não duplica.
+ * Parcelas com vencimento já passado entram como pagas (a fatura foi paga pela conta).
+ */
+export function planCardPurchase(
+  t: PluggyTransaction,
+  cardId: string,
+  closingDay: number | null,
+  dueDay: number | null,
+  today = todayBR(),
+): CardPurchasePlan {
+  const meta = t.creditCardMetadata;
+  const total = meta?.totalInstallments && meta.totalInstallments > 1 ? Math.min(meta.totalInstallments, 480) : 1;
+  const posted = toBrazilDate(t.date);
+  const settle = (due: string) =>
+    due < today ? { status: 'paid' as const, payment_date: due } : { status: 'pending' as const, payment_date: null };
+
+  if (total === 1) {
+    const due = invoiceDueDate(posted, closingDay, dueDay);
+    return {
+      externalId: t.id,
+      name: t.description || 'Compra no cartão',
+      total: t.amount,
+      installments: [{ installment_number: 1, amount: money(t.amount), due_date: due, ...settle(due) }],
+    };
+  }
+
+  const n = Math.min(Math.max(1, meta?.installmentNumber ?? 1), total);
+  const purchase = meta?.purchaseDate ? toBrazilDate(meta.purchaseDate) : null;
+  // Alguns bancos lançam cada parcela na data da fatura; outros repetem a data da compra.
+  const dueN =
+    purchase && purchase === posted && n > 1
+      ? addMonths(invoiceDueDate(purchase, closingDay, dueDay), n - 1, dueDay ?? undefined)
+      : invoiceDueDate(posted, closingDay, dueDay);
+  const day = dueDay ?? Number(dueN.slice(8, 10));
+  const firstDue = addMonths(dueN, -(n - 1), day);
+  const name = purchaseBaseName(t.description);
+  const key = [cardId, name.toUpperCase(), total, Math.round(t.amount * 100), purchase ?? firstDue.slice(0, 7)].join('|');
+  const installments = Array.from({ length: total }, (_, i) => {
+    const due = addMonths(firstDue, i, day);
+    return { installment_number: i + 1, amount: money(t.amount), due_date: due, ...settle(due) };
+  });
+  return {
+    externalId: `parc:${sha256(key).slice(0, 59)}`,
+    name: `${name} (${total}x)`,
+    total: Math.round(t.amount * 100 * total) / 100,
+    installments,
+  };
 }
 
 /** Compra antes do fechamento entra na fatura do mês; depois, na do mês seguinte. */
@@ -510,7 +606,9 @@ function mapIndexer(rateType?: string | null): 'cdi' | 'selic' | 'ipca' | 'prefi
   return null;
 }
 
-async function syncInvestment(userId: string, holderId: string | null, p: PluggyInvestment, summary: SyncSummary) {
+type InvestmentOwner = { bankId: string | null; holderId: string | null; institution: string | null };
+
+async function syncInvestment(userId: string, owner: InvestmentOwner, p: PluggyInvestment, summary: SyncSummary) {
   const current = Math.max(0, Number(p.balance ?? p.amount ?? 0));
   const invested = Math.max(0, Number(p.amountOriginal ?? p.amount ?? p.balance ?? 0));
   const [existing] = await db()
@@ -519,6 +617,13 @@ async function syncInvestment(userId: string, holderId: string | null, p: Pluggy
     .where(and(eq(investments.user_id, userId), eq(investments.external_id, p.id)));
 
   if (existing) {
+    // Importados antes de o banco estar vinculado: passam a apontar para ele.
+    if (!existing.bank_id && owner.bankId) {
+      await db()
+        .update(investments)
+        .set({ bank_id: owner.bankId, holder_id: existing.holder_id ?? owner.holderId, updated_at: new Date() })
+        .where(eq(investments.id, existing.id));
+    }
     if (p.status === 'TOTAL_WITHDRAWAL' || current === 0) {
       if (existing.active) {
         await db().update(investments).set({ active: false, updated_at: new Date() }).where(eq(investments.id, existing.id));
@@ -541,10 +646,11 @@ async function syncInvestment(userId: string, holderId: string | null, p: Pluggy
       .insert(investments)
       .values({
         user_id: userId,
-        holder_id: holderId,
+        holder_id: owner.holderId,
+        bank_id: owner.bankId,
         name: p.name.slice(0, 140),
         type,
-        institution_name: p.issuer?.slice(0, 80) ?? null,
+        institution_name: owner.bankId ? null : (owner.institution ?? p.issuer?.slice(0, 80) ?? null),
         invested_amount: '0',
         current_value: '0',
         start_date: start,

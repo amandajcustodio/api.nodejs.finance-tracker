@@ -20,7 +20,7 @@ const { setDbForTests } = await import('../src/db/client.js');
 const schema = await import('../src/db/schema.js');
 const { hashPassword, passwordProblems } = await import('../src/auth/password.js');
 const { app } = await import('../src/app.js');
-const { invoiceDueDate, isInternalTransfer } = await import('../src/services/pluggy-sync.js');
+const { invoiceDueDate, isInternalTransfer, planCardPurchase, purchaseBaseName } = await import('../src/services/pluggy-sync.js');
 const { generateInstallments, todayBR } = await import('../src/lib/finance.js');
 
 // A parcela 1 vence 30 dias atrás. Assim o PIX simulado no teste do Pluggy fica longe da
@@ -109,6 +109,39 @@ describe('regras financeiras', () => {
       assert.equal(isInternalTransfer({ description: d }), false, d);
     }
     assert.equal(isInternalTransfer({ description: 'PIX ENVIADO', category: 'Credit card payment' }), true);
+  });
+
+  it('compra parcelada no cartão gera todas as parcelas, inclusive as futuras', () => {
+    assert.equal(purchaseBaseName('LOJA X PARC 02/10'), 'LOJA X');
+    assert.equal(purchaseBaseName('Loja X - Parcela 3 de 10'), 'Loja X');
+    assert.equal(purchaseBaseName('AMAZON 04/12'), 'AMAZON');
+    const t = (n: number, date: string, purchaseDate = '2026-03-10T12:00:00Z') => ({
+      id: `t${n}`, accountId: 'c', description: `LOJA X PARC ${String(n).padStart(2, '0')}/10`, date, amount: 100,
+      type: 'DEBIT' as const, creditCardMetadata: { installmentNumber: n, totalInstallments: 10, purchaseDate },
+    });
+    // Parcela 2 lançada na fatura seguinte (fecha dia 5, vence dia 12).
+    const p2 = planCardPurchase(t(2, '2026-04-10T12:00:00Z'), 'card', 5, 12, '2026-04-20');
+    assert.equal(p2.installments.length, 10);
+    assert.equal(p2.total, 1000);
+    assert.equal(p2.name, 'LOJA X (10x)');
+    assert.equal(p2.installments[0].due_date, '2026-04-12');
+    assert.equal(p2.installments[1].due_date, '2026-05-12');
+    assert.equal(p2.installments[9].due_date, '2027-01-12');
+    assert.equal(p2.installments[0].status, 'paid', 'fatura já vencida');
+    assert.equal(p2.installments[1].status, 'pending');
+    // A parcela 3, no mês seguinte, é a mesma compra.
+    const p3 = planCardPurchase(t(3, '2026-05-10T12:00:00Z'), 'card', 5, 12, '2026-05-20');
+    assert.equal(p3.externalId, p2.externalId);
+    assert.equal(p3.installments[2].due_date, '2026-06-12');
+    // Banco que repete a data da compra em todas as parcelas.
+    const same = planCardPurchase(t(4, '2026-03-10T12:00:00Z'), 'card', 5, 12, '2026-04-20');
+    assert.equal(same.externalId, p2.externalId);
+    assert.equal(same.installments[0].due_date, '2026-04-12');
+    assert.ok(p2.externalId.length <= 64);
+    // À vista continua uma parcela só, com o id da transação.
+    const single = planCardPurchase({ ...t(1, '2026-04-10T12:00:00Z'), creditCardMetadata: null, description: 'Mercado' }, 'card', 5, 12, '2026-04-20');
+    assert.equal(single.externalId, 't1');
+    assert.equal(single.installments.length, 1);
   });
 
   it('calcula vencimento da fatura', () => {
@@ -492,8 +525,13 @@ describe('API', () => {
       { id: 'tx-5', accountId: 'acc-bank', description: 'PAGAMENTO FATURA CARTAO', date: daysAfterFirstDue(4), amount: -500, type: 'DEBIT', status: 'POSTED', category: 'Credit card payment' },
       { id: 'tx-6', accountId: 'acc-bank', description: 'APLICACAO CDB', date: daysAfterFirstDue(4), amount: -300, type: 'DEBIT', status: 'POSTED' },
     ];
-    const cardTx = [
+    const purchaseDate = new Date(Date.parse(daysAfterFirstDue(3)) - 31 * 86_400_000).toISOString();
+    const cardTx: Record<string, unknown>[] = [
       { id: 'tx-c1', accountId: 'acc-card', description: 'Mercado', date: daysAfterFirstDue(3), amount: 120, type: 'DEBIT', status: 'POSTED' },
+      {
+        id: 'tx-c2', accountId: 'acc-card', description: 'LOJA X PARC 02/10', date: daysAfterFirstDue(3), amount: 100, type: 'DEBIT', status: 'POSTED',
+        creditCardMetadata: { installmentNumber: 2, totalInstallments: 10, purchaseDate },
+      },
     ];
     let failSecond = false;
     globalThis.fetch = (async (input: string | URL) => {
@@ -554,8 +592,13 @@ describe('API', () => {
       assert.equal(s1.body.imported, 5);
       assert.equal(s1.body.reconciled, 1); // PIX de 600 um dia após o vencimento → parcela 1
       assert.equal(s1.body.bank_entries, 2, 'padaria vira despesa e o PIX recebido vira receita');
-      assert.equal(s1.body.card_expenses, 1);
+      assert.equal(s1.body.card_expenses, 2, 'compra à vista e compra parcelada');
       assert.deepEqual(s1.body.errors, []);
+      // No mês seguinte chega a parcela 3 da mesma compra: não pode virar outra despesa.
+      cardTx.push({
+        id: 'tx-c3', accountId: 'acc-card', description: 'LOJA X PARC 03/10', date: daysAfterFirstDue(4), amount: 100, type: 'DEBIT', status: 'POSTED',
+        creditCardMetadata: { installmentNumber: 3, totalInstallments: 10, purchaseDate },
+      });
       const s2 = await a.post('/integrations/pluggy/sync');
       assert.equal(s2.body.imported, 0, 'não duplica');
       assert.equal(s2.body.bank_entries, 0, 'não duplica lançamentos');
@@ -596,6 +639,15 @@ describe('API', () => {
       assert.equal(lci.indexer, 'cdi');
       assert.equal(lci.invested_amount, 2000);
       assert.equal(lci.current_value, 2100);
+      assert.equal(lci.bank_id, bankId, 'investimento fica no banco da conexão');
+      const parcel = boot.expenses.find((e: { name: string }) => e.name === 'LOJA X (10x)');
+      assert.equal(parcel.type, 'installment');
+      assert.equal(parcel.total_amount, 1000);
+      assert.equal(parcel.holder_id, husbandId);
+      const parcelInst = boot.expense_installments.filter((p: { expense_id: string }) => p.expense_id === parcel.id);
+      assert.equal(parcelInst.length, 10, 'parcelas atuais e futuras lançadas');
+      assert.ok(parcelInst.some((p: { status: string }) => p.status === 'pending'));
+      assert.equal(boot.expenses.filter((e: { name: string }) => e.name.startsWith('LOJA X')).length, 1);
 
       // Remover uma integração desvincula só as contas dela.
       assert.equal((await a.del(`/integrations/pluggy/${second.body.id}`)).status, 204);
