@@ -1,5 +1,5 @@
 {
-  "id": "82cb3449-c91b-4b4a-b7ca-c3ae395e9508",
+  "id": "7e83afc2-e549-4d9e-9c4f-ea7ce5fd3cc9",
   "prevId": "028ad647-7b03-44fb-b115-f5c6b979048e",
   "version": "7",
   "dialect": "postgresql",
@@ -1486,6 +1486,12 @@
           "notNull": true,
           "default": true
         },
+        "external_id": {
+          "name": "external_id",
+          "type": "varchar(64)",
+          "primaryKey": false,
+          "notNull": false
+        },
         "created_at": {
           "name": "created_at",
           "type": "timestamp with time zone",
@@ -1513,6 +1519,27 @@
             }
           ],
           "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "incomes_external_uq": {
+          "name": "incomes_external_uq",
+          "columns": [
+            {
+              "expression": "user_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "external_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": true,
           "concurrently": false,
           "method": "btree",
           "with": {}

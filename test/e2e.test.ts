@@ -20,7 +20,7 @@ const { setDbForTests } = await import('../src/db/client.js');
 const schema = await import('../src/db/schema.js');
 const { hashPassword, passwordProblems } = await import('../src/auth/password.js');
 const { app } = await import('../src/app.js');
-const { invoiceDueDate } = await import('../src/services/pluggy-sync.js');
+const { invoiceDueDate, isInternalTransfer } = await import('../src/services/pluggy-sync.js');
 const { generateInstallments, todayBR } = await import('../src/lib/finance.js');
 
 // A parcela 1 vence 30 dias atrás. Assim o PIX simulado no teste do Pluggy fica longe da
@@ -101,6 +101,16 @@ describe('regras financeiras', () => {
     assert.match(passwordProblems('Senha 123')!, /símbolo/); // espaço não conta como símbolo
     assert.match(passwordProblems('a')!, /8 caracteres, uma letra maiúscula, um número, um símbolo/);
   });
+  it('reconhece transferências internas (não viram despesa/receita)', () => {
+    for (const d of ['PAGAMENTO FATURA CARTAO', 'PAG FAT CARTAO 1234', 'Pagamento de cartão de crédito', 'APLICACAO CDB', 'RESGATE POUPANCA', 'TRANSF ENTRE CONTAS']) {
+      assert.equal(isInternalTransfer({ description: d }), true, d);
+    }
+    for (const d of ['COMPRA CARTAO DEB MC 27/12 SUPERFOODS', 'PIX ENVIADO Mercado Pago', 'JUROS SALDO UTILIZ ATE LIMITE', 'PIX RECEBIDO']) {
+      assert.equal(isInternalTransfer({ description: d }), false, d);
+    }
+    assert.equal(isInternalTransfer({ description: 'PIX ENVIADO', category: 'Credit card payment' }), true);
+  });
+
   it('calcula vencimento da fatura', () => {
     assert.equal(invoiceDueDate('2026-03-05', 10, 17), '2026-03-17'); // antes do fechamento
     assert.equal(invoiceDueDate('2026-03-12', 10, 17), '2026-04-17'); // depois do fechamento
@@ -450,6 +460,9 @@ describe('API', () => {
       { id: 'tx-1', accountId: 'acc-bank', description: 'PIX Notebook', date: daysAfterFirstDue(1), amount: -600, type: 'DEBIT', status: 'POSTED' },
       { id: 'tx-2', accountId: 'acc-bank', description: 'Padaria', date: daysAfterFirstDue(2), amount: -15.5, type: 'DEBIT', status: 'POSTED' },
       { id: 'tx-3', accountId: 'acc-bank', description: 'Pendente', date: daysAfterFirstDue(2), amount: -1, type: 'DEBIT', status: 'PENDING' },
+      { id: 'tx-4', accountId: 'acc-bank', description: 'PIX RECEBIDO Cliente', date: daysAfterFirstDue(3), amount: 1234.56, type: 'CREDIT', status: 'POSTED' },
+      { id: 'tx-5', accountId: 'acc-bank', description: 'PAGAMENTO FATURA CARTAO', date: daysAfterFirstDue(4), amount: -500, type: 'DEBIT', status: 'POSTED', category: 'Credit card payment' },
+      { id: 'tx-6', accountId: 'acc-bank', description: 'APLICACAO CDB', date: daysAfterFirstDue(4), amount: -300, type: 'DEBIT', status: 'POSTED' },
     ];
     const cardTx = [
       { id: 'tx-c1', accountId: 'acc-card', description: 'Mercado', date: daysAfterFirstDue(3), amount: 120, type: 'DEBIT', status: 'POSTED' },
@@ -510,12 +523,14 @@ describe('API', () => {
       assert.equal(card.body.pluggy_integration_id, second.body.id);
 
       const s1 = await a.post('/integrations/pluggy/sync');
-      assert.equal(s1.body.imported, 2);
+      assert.equal(s1.body.imported, 5);
       assert.equal(s1.body.reconciled, 1); // PIX de 600 um dia após o vencimento → parcela 1
+      assert.equal(s1.body.bank_entries, 2, 'padaria vira despesa e o PIX recebido vira receita');
       assert.equal(s1.body.card_expenses, 1);
       assert.deepEqual(s1.body.errors, []);
       const s2 = await a.post('/integrations/pluggy/sync');
       assert.equal(s2.body.imported, 0, 'não duplica');
+      assert.equal(s2.body.bank_entries, 0, 'não duplica lançamentos');
       assert.equal(s2.body.card_expenses, 0, 'não duplica compras');
       assert.equal(s1.body.investments, 1, 'importa a aplicação do banco');
       assert.equal(s2.body.investments, 0, 'não duplica aplicação');
@@ -535,6 +550,16 @@ describe('API', () => {
       const pix = boot.bank_transactions.find((t: { description: string }) => t.description === 'PIX Notebook');
       assert.equal(pix.source, 'pluggy');
       assert.ok(pix.expense_installment_id, 'conciliada com a parcela pendente');
+      const bakery = boot.expenses.find((e: { name: string }) => e.name === 'Padaria');
+      assert.ok(bakery?.imported, 'transação sem parcela vira despesa');
+      const bakeryInst = boot.expense_installments.find((p: { expense_id: string }) => p.expense_id === bakery.id);
+      assert.equal(bakeryInst.status, 'paid');
+      assert.equal(bakeryInst.bank_id, bankId);
+      const pixIn = boot.incomes.find((i: { name: string }) => i.name === 'PIX RECEBIDO Cliente');
+      assert.ok(pixIn, 'crédito sem parcela vira receita');
+      assert.equal(boot.income_installments.find((p: { income_id: string }) => p.income_id === pixIn.id).status, 'received');
+      assert.equal(boot.expenses.some((e: { name: string }) => /FATURA|APLICACAO/.test(e.name)), false, 'fatura e aplicação ficam só em movimentações');
+      assert.equal(boot.bank_transactions.filter((t: { source: string }) => t.source === 'pluggy').length, 5);
       const market = boot.expenses.find((e: { name: string }) => e.name === 'Mercado');
       assert.equal(market.holder_id, husbandId, 'compra importada herda a pessoa do cartão');
       const lci = boot.investments.find((i: { imported: boolean }) => i.imported);

@@ -261,10 +261,12 @@ export const incomes = pgTable(
     frequency: frequency('frequency'),
     notes: text('notes'),
     active: boolean('active').notNull().default(true),
+    external_id: varchar('external_id', { length: 64 }), // transação importada (Pluggy)
     ...timestamps,
   },
   (t) => [
     index('incomes_user_idx').on(t.user_id),
+    uniqueIndex('incomes_external_uq').on(t.user_id, t.external_id),
     check('incomes_amount_ck', sql`${t.total_amount} > 0`),
     check('incomes_count_ck', sql`${t.installment_count} between 1 and 480`),
   ],

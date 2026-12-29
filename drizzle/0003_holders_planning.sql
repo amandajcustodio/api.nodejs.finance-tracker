@@ -27,6 +27,7 @@ ALTER TABLE "credit_cards" ADD COLUMN "pluggy_integration_id" uuid;--> statement
 ALTER TABLE "expenses" ADD COLUMN "holder_id" uuid;--> statement-breakpoint
 ALTER TABLE "expenses" ADD COLUMN "event_id" uuid;--> statement-breakpoint
 ALTER TABLE "incomes" ADD COLUMN "holder_id" uuid;--> statement-breakpoint
+ALTER TABLE "incomes" ADD COLUMN "external_id" varchar(64);--> statement-breakpoint
 ALTER TABLE "investment_goals" ADD COLUMN "saved_amount" numeric(14, 2) DEFAULT '0' NOT NULL;--> statement-breakpoint
 ALTER TABLE "investment_goals" ADD COLUMN "monthly_contribution" numeric(14, 2);--> statement-breakpoint
 ALTER TABLE "investment_goals" ADD COLUMN "expected_rate" numeric(6, 2);--> statement-breakpoint
@@ -47,6 +48,7 @@ ALTER TABLE "incomes" ADD CONSTRAINT "incomes_holder_id_holders_id_fk" FOREIGN K
 ALTER TABLE "investments" ADD CONSTRAINT "investments_holder_id_holders_id_fk" FOREIGN KEY ("holder_id") REFERENCES "public"."holders"("id") ON DELETE set null ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "pluggy_integrations" ADD CONSTRAINT "pluggy_integrations_holder_id_holders_id_fk" FOREIGN KEY ("holder_id") REFERENCES "public"."holders"("id") ON DELETE set null ON UPDATE no action;--> statement-breakpoint
 CREATE INDEX "expenses_event_idx" ON "expenses" USING btree ("event_id");--> statement-breakpoint
+CREATE UNIQUE INDEX "incomes_external_uq" ON "incomes" USING btree ("user_id","external_id");--> statement-breakpoint
 CREATE INDEX "pluggy_integrations_user_idx" ON "pluggy_integrations" USING btree ("user_id");--> statement-breakpoint
 CREATE UNIQUE INDEX "pluggy_integrations_client_uq" ON "pluggy_integrations" USING btree ("user_id","client_id");--> statement-breakpoint
 ALTER TABLE "investment_goals" ADD CONSTRAINT "investment_goals_saved_ck" CHECK ("investment_goals"."saved_amount" >= 0);--> statement-breakpoint

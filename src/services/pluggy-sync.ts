@@ -8,7 +8,12 @@
  *     ela é "adotada" em vez de criar outra;
  *   - se houver exatamente UMA parcela pendente com o mesmo valor e vencimento em ±5 dias,
  *     ela é marcada como paga/recebida automaticamente (conciliação);
+ *   - o que não foi conciliado vira uma despesa/receita única já paga/recebida, categoria
+ *     "Importado", ligada à transação — assim aparece em Despesas e Receitas. Ficam só em
+ *     Movimentações o pagamento da fatura do cartão (as compras já entram pelo cartão),
+ *     aplicações/resgates de investimentos e transferências entre contas próprias;
  *   - o current_balance do banco passa a ser o saldo informado pelo banco.
+ * Contas vinculadas depois da primeira sincronização também recebem os últimos 90 dias.
  * Investimentos (GET /investments):
  *   - cada aplicação vira um investimento (sem banco vinculado — o dinheiro já está aplicado),
  *     identificado pelo id do Pluggy; nas próximas sincronizações só o valor atual é atualizado;
@@ -17,7 +22,7 @@
  *   - cada compra vira uma despesa one_time no cartão, categoria "Importado", com vencimento
  *     na data da fatura (calculada pelos dias de fechamento/vencimento do cartão).
  */
-import { and, asc, between, eq, isNull, sql } from 'drizzle-orm';
+import { and, asc, between, eq, isNotNull, isNull, sql } from 'drizzle-orm';
 import { db, type Tx } from '../db/client.js';
 import {
   bankTransactions,
@@ -42,11 +47,15 @@ export interface SyncSummary {
   imported: number;
   reconciled: number;
   card_expenses: number;
+  /** Despesas/receitas criadas a partir de transações da conta. */
+  bank_entries: number;
   investments: number;
   errors: string[];
 }
 
 const MATCH_WINDOW_DAYS = 5;
+/** Histórico buscado na primeira sincronização de cada conta/cartão. */
+const FIRST_SYNC_DAYS = 90;
 const IMPORTED_CATEGORY = 'Importado'; // nome exibido ao usuário
 const addDays = (d: string, n: number) =>
   new Date(Date.parse(`${d}T12:00:00Z`) + n * 86_400_000).toISOString().slice(0, 10);
@@ -66,7 +75,7 @@ type Integration = Awaited<ReturnType<typeof pluggyClientsFor>>[number];
 
 /** Sincroniza todas as integrações do usuário; o erro de uma não interrompe as outras. */
 export async function syncUser(userId: string): Promise<SyncSummary> {
-  const summary: SyncSummary = { accounts: 0, imported: 0, reconciled: 0, card_expenses: 0, investments: 0, errors: [] };
+  const summary: SyncSummary = { accounts: 0, imported: 0, reconciled: 0, card_expenses: 0, bank_entries: 0, investments: 0, errors: [] };
   for (const integration of await pluggyClientsFor(userId)) {
     await syncIntegration(userId, integration, summary);
   }
@@ -134,11 +143,43 @@ async function syncBankAccount(
     .where(and(eq(banks.user_id, userId), eq(banks.pluggy_account_id, acc.id)));
   if (!bank) return; // conta ainda não vinculada pelo usuário
 
-  const txs = (await client.getTransactions(acc.id, from, to)).filter(
+  // Conta vinculada depois da primeira sincronização: busca o histórico inicial completo.
+  const [anyImported] = await db()
+    .select({ id: bankTransactions.id })
+    .from(bankTransactions)
+    .where(and(eq(bankTransactions.bank_id, bank.id), eq(bankTransactions.source, 'pluggy')))
+    .limit(1);
+  const since = anyImported ? from : addDays(to, -FIRST_SYNC_DAYS);
+
+  const txs = (await client.getTransactions(acc.id, since, to)).filter(
     (t) => t.status !== 'PENDING' && Math.abs(t.amount) >= 0.01,
   );
+  const categoryIds = {
+    expense: await importedCategoryId(userId, 'expense'),
+    income: await importedCategoryId(userId, 'income'),
+  };
   for (const t of txs) {
-    await db().transaction((tx) => importBankTransaction(tx, userId, bank.id, t, summary));
+    await db().transaction((tx) => importBankTransaction(tx, userId, bank, t, categoryIds, summary));
+  }
+  // Transações importadas antes desta versão (ou fora da janela) que ainda não viraram lançamento.
+  const seen = new Set(txs.map((t) => t.id));
+  const orphans = await db()
+    .select()
+    .from(bankTransactions)
+    .where(
+      and(
+        eq(bankTransactions.bank_id, bank.id),
+        eq(bankTransactions.source, 'pluggy'),
+        isNull(bankTransactions.expense_installment_id),
+        isNull(bankTransactions.income_installment_id),
+        isNull(bankTransactions.investment_movement_id),
+      ),
+    );
+  for (const row of orphans) {
+    if (!row.external_id || seen.has(row.external_id) || isInternalTransfer({ description: row.description })) continue;
+    await db().transaction((tx) =>
+      createImportedEntry(tx, userId, bank, row, categoryIds, summary),
+    );
   }
   await db()
     .update(banks)
@@ -146,7 +187,100 @@ async function syncBankAccount(
     .where(eq(banks.id, bank.id));
 }
 
-async function importBankTransaction(tx: Tx, userId: string, bankId: string, t: PluggyTransaction, summary: SyncSummary) {
+/**
+ * Movimentações que não são gasto nem ganho: pagamento da fatura do cartão (as compras já
+ * entram pelo cartão), aplicações e resgates (já são investimentos) e transferências entre
+ * contas da mesma pessoa. Usa a categoria do Open Finance quando houver e a descrição do banco.
+ */
+export function isInternalTransfer(t: { description?: string | null; category?: string | null }): boolean {
+  if (t.category && /credit card payment|same (ownership|person)|investment|proceeds/i.test(t.category)) return true;
+  const d = (t.description ?? '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toUpperCase();
+  return (
+    /\bPAG(AMENTO|TO)?\.?\s+(DE\s+)?(FAT(URA)?|CARTAO(\s+DE)?\s+CREDITO)\b/.test(d) ||
+    /\bFATURA\s+CARTAO\b/.test(d) ||
+    /\b(APLICACAO|APLIC\.?|RESGATE)\b/.test(d) ||
+    /\bTRANSF(ERENCIA)?\.?\s+(ENTRE\s+CONTAS|MESMA\s+TITULARIDADE)\b/.test(d)
+  );
+}
+
+type CategoryIds = { expense: string; income: string };
+type BankRow = typeof banks.$inferSelect;
+type BankTransactionRow = typeof bankTransactions.$inferSelect;
+
+/** Cria a despesa/receita única, já liquidada, que corresponde a uma transação importada. */
+async function createImportedEntry(
+  tx: Tx,
+  userId: string,
+  bank: BankRow,
+  row: BankTransactionRow,
+  categoryIds: CategoryIds,
+  summary: SyncSummary,
+) {
+  const date = toBrazilDate(row.transaction_date.toISOString());
+  const name = (row.description || 'Transação bancária').slice(0, 140);
+  const common = {
+    user_id: userId,
+    holder_id: bank.holder_id,
+    name,
+    type: 'one_time' as const,
+    total_amount: row.amount,
+    installment_count: 1,
+    notes: 'Importado automaticamente via Open Finance.',
+    external_id: row.external_id,
+  };
+  if (row.type === 'expense') {
+    const [e] = await tx
+      .insert(expenses)
+      .values({ ...common, category_id: categoryIds.expense })
+      .onConflictDoNothing()
+      .returning();
+    if (!e) return;
+    const [p] = await tx
+      .insert(expenseInstallments)
+      .values({
+        expense_id: e.id,
+        installment_number: 1,
+        amount: row.amount,
+        due_date: date,
+        payment_date: date,
+        status: 'paid',
+        bank_id: bank.id,
+      })
+      .returning();
+    await tx.update(bankTransactions).set({ expense_installment_id: p.id }).where(eq(bankTransactions.id, row.id));
+  } else {
+    const [i] = await tx
+      .insert(incomes)
+      .values({ ...common, category_id: categoryIds.income })
+      .onConflictDoNothing()
+      .returning();
+    if (!i) return;
+    const [p] = await tx
+      .insert(incomeInstallments)
+      .values({
+        income_id: i.id,
+        installment_number: 1,
+        amount: row.amount,
+        due_date: date,
+        payment_date: date,
+        status: 'received',
+        bank_id: bank.id,
+      })
+      .returning();
+    await tx.update(bankTransactions).set({ income_installment_id: p.id }).where(eq(bankTransactions.id, row.id));
+  }
+  summary.bank_entries++;
+}
+
+async function importBankTransaction(
+  tx: Tx,
+  userId: string,
+  bank: BankRow,
+  t: PluggyTransaction,
+  categoryIds: CategoryIds,
+  summary: SyncSummary,
+) {
+  const bankId = bank.id;
   const [exists] = await tx
     .select({ id: bankTransactions.id })
     .from(bankTransactions)
@@ -216,6 +350,7 @@ async function importBankTransaction(tx: Tx, userId: string, bankId: string, t: 
     if (candidates.length === 1) {
       await payExpenseInstallment(tx, userId, candidates[0].id, date, bankId, created.id);
       summary.reconciled++;
+      return;
     }
   } else {
     const candidates = await tx
@@ -236,8 +371,12 @@ async function importBankTransaction(tx: Tx, userId: string, bankId: string, t: 
     if (candidates.length === 1) {
       await receiveIncomeInstallment(tx, userId, candidates[0].id, date, bankId, created.id);
       summary.reconciled++;
+      return;
     }
   }
+
+  // 3) Sem parcela correspondente: vira um lançamento próprio (exceto transferências internas).
+  if (!isInternalTransfer(t)) await createImportedEntry(tx, userId, bank, created, categoryIds, summary);
 }
 
 // ─── Cartão de crédito ──────────────────────────────────────────────────────
@@ -255,10 +394,18 @@ async function syncCardAccount(
     .where(and(eq(creditCards.user_id, userId), eq(creditCards.pluggy_account_id, acc.id)));
   if (!card) return;
 
+  // Cartão vinculado depois da primeira sincronização: busca o histórico inicial completo.
+  const [anyImported] = await db()
+    .select({ id: expenses.id })
+    .from(expenses)
+    .where(and(eq(expenses.credit_card_id, card.id), isNotNull(expenses.external_id)))
+    .limit(1);
+  const since = anyImported ? from : addDays(to, -FIRST_SYNC_DAYS);
+
   // Compras (valor positivo). Pagamentos de fatura/estornos (negativos) são ignorados aqui.
-  const purchases = (await client.getTransactions(acc.id, from, to)).filter((t) => t.amount >= 0.01);
+  const purchases = (await client.getTransactions(acc.id, since, to)).filter((t) => t.amount >= 0.01);
   if (!purchases.length) return;
-  const categoryId = await importedCategoryId(userId);
+  const categoryId = await importedCategoryId(userId, 'expense');
 
   for (const t of purchases) {
     const inserted = await db().transaction(async (tx) => {
@@ -306,24 +453,24 @@ export function invoiceDueDate(purchase: string, closingDay: number | null, dueD
   return addMonths(purchase.slice(0, 8) + '01', dueMonth, dueDay);
 }
 
-async function importedCategoryId(userId: string): Promise<string> {
+async function importedCategoryId(userId: string, type: 'expense' | 'income'): Promise<string> {
   const [found] = await db()
     .select({ id: categories.id })
     .from(categories)
     .where(
       and(
         eq(categories.user_id, userId),
-        eq(categories.type, 'expense'),
+        eq(categories.type, type),
         sql`lower(${categories.name}) = ${IMPORTED_CATEGORY.toLowerCase()}`,
       ),
     );
   if (found) return found.id;
   const [created] = await db()
     .insert(categories)
-    .values({ user_id: userId, name: IMPORTED_CATEGORY, type: 'expense' })
+    .values({ user_id: userId, name: IMPORTED_CATEGORY, type })
     .onConflictDoNothing()
     .returning({ id: categories.id });
-  return created?.id ?? importedCategoryId(userId);
+  return created?.id ?? importedCategoryId(userId, type);
 }
 
 // ─── Investimentos ──────────────────────────────────────────────────────────
