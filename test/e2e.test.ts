@@ -20,7 +20,7 @@ const { setDbForTests } = await import('../src/db/client.js');
 const schema = await import('../src/db/schema.js');
 const { hashPassword, passwordProblems } = await import('../src/auth/password.js');
 const { app } = await import('../src/app.js');
-const { invoiceDueDate } = await import('../src/services/pluggy-sync.js');
+const { invoiceDueDate, isInternalTransfer } = await import('../src/services/pluggy-sync.js');
 const { generateInstallments, todayBR } = await import('../src/lib/finance.js');
 
 // A parcela 1 vence 30 dias atrás. Assim o PIX simulado no teste do Pluggy fica longe da
@@ -101,6 +101,16 @@ describe('regras financeiras', () => {
     assert.match(passwordProblems('Senha 123')!, /símbolo/); // espaço não conta como símbolo
     assert.match(passwordProblems('a')!, /8 caracteres, uma letra maiúscula, um número, um símbolo/);
   });
+  it('reconhece transferências internas (não viram despesa/receita)', () => {
+    for (const d of ['PAGAMENTO FATURA CARTAO', 'PAG FAT CARTAO 1234', 'Pagamento de cartão de crédito', 'APLICACAO CDB', 'RESGATE POUPANCA', 'TRANSF ENTRE CONTAS']) {
+      assert.equal(isInternalTransfer({ description: d }), true, d);
+    }
+    for (const d of ['COMPRA CARTAO DEB MC 27/12 SUPERFOODS', 'PIX ENVIADO Mercado Pago', 'JUROS SALDO UTILIZ ATE LIMITE', 'PIX RECEBIDO']) {
+      assert.equal(isInternalTransfer({ description: d }), false, d);
+    }
+    assert.equal(isInternalTransfer({ description: 'PIX ENVIADO', category: 'Credit card payment' }), true);
+  });
+
   it('calcula vencimento da fatura', () => {
     assert.equal(invoiceDueDate('2026-03-05', 10, 17), '2026-03-17'); // antes do fechamento
     assert.equal(invoiceDueDate('2026-03-12', 10, 17), '2026-04-17'); // depois do fechamento
@@ -118,6 +128,7 @@ describe('API', () => {
   let expenseId = '';
   let installments: { id: string; amount: number; status: string }[] = [];
   let investmentId = '';
+  let husbandId = '';
 
   it('rejeita login inválido sem revelar se o e-mail existe', async () => {
     const r1 = await a.post('/auth/login', { email: 'naoexiste@teste.com', password: 'x' });
@@ -334,7 +345,7 @@ describe('API', () => {
     const btcId = r.body.investments[0].id;
     globalThis.fetch = (async (input: string | URL) => {
       const url = String(input);
-      if (url.includes('api.binance.com') && url.includes('BTCBRL')) return new Response(JSON.stringify({ price: '400000.00' }), { status: 200 });
+      if (url.includes('binance') && url.includes('BTCBRL')) return new Response(JSON.stringify({ price: '400000.00' }), { status: 200 });
       return new Response('{}', { status: 404 });
     }) as typeof fetch;
     try {
@@ -380,56 +391,319 @@ describe('API', () => {
     assert.equal((await a.patch(`/investments/${investmentId}`, { active: false })).body.investments[0].active, false);
   });
 
-  it('sincroniza Open Finance (Pluggy simulado): importa, deduplica e concilia', async () => {
+  it('investimentos: FII cotado sem BRAPI_TOKEN (Yahoo de reserva)', async () => {
+    const realFetch = globalThis.fetch;
+    const r = await a.post('/investments', {
+      name: 'MXRF11', type: 'reits', bank_id: null, institution_name: 'Corretora', goal_id: null,
+      invested_amount: 1000, current_value: null, quantity: 100, debit_bank_id: null,
+      start_date: '2026-02-01', maturity_date: null, indexer: null, rate: null, liquidity: 'd_plus',
+      liquidity_days: 2, risk: 'medium', tax_exempt: true, ticker: 'mxrf11', auto_quote: true, notes: null,
+    });
+    assert.equal(r.status, 201);
+    globalThis.fetch = (async (input: string | URL) => {
+      const url = String(input);
+      if (url.includes('brapi.dev')) return new Response('{}', { status: 401 });
+      if (url.includes('yahoo.com') && url.includes('MXRF11.SA')) {
+        return new Response(JSON.stringify({ chart: { result: [{ meta: { regularMarketPrice: 10.5 } }] } }), { status: 200 });
+      }
+      if (url.includes('BTCBRL')) return new Response(JSON.stringify({ price: '400000.00' }), { status: 200 });
+      return new Response('{}', { status: 404 });
+    }) as typeof fetch;
+    try {
+      const q = await a.post('/investments/quotes');
+      assert.deepEqual(q.body.errors, []);
+      const fii = q.body.investments.find((i: { id: string }) => i.id === r.body.investments[0].id);
+      assert.equal(fii.current_value, 1050);
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+  });
+
+  it('pessoas, eventos com despesas pendentes e metas com previsão', async () => {
+    const amanda = await a.post('/holders', { name: 'Amanda' });
+    assert.equal(amanda.status, 201);
+    husbandId = (await a.post('/holders', { name: 'Marido' })).body.id;
+    assert.equal((await a.post('/holders', { name: 'marido' })).status, 409, 'nome repetido');
+    assert.equal((await b.patch(`/holders/${husbandId}`, { name: 'X' })).status, 404, 'pessoa de outro usuário');
+
+    const bank = await a.patch(`/banks/${bankId}`, { holder_id: amanda.body.id });
+    assert.equal(bank.body.holder_id, amanda.body.id);
+    assert.equal((await b.post('/banks', { name: 'X', initial_balance: 0, holder_id: husbandId })).status, 404);
+    const income = await a.post('/incomes', {
+      name: 'Salário Marido', category_id: incomeCategory, type: 'fixed', total_amount: 5000,
+      first_due_date: '2027-01-05', installment_count: 1, frequency: 'monthly', notes: null, holder_id: husbandId,
+    });
+    assert.equal(income.body.income.holder_id, husbandId);
+
+    const ev = await a.post('/events', { name: 'Casamento da prima', date: '2027-03-20', budget: 2000 });
+    assert.equal(ev.status, 201);
+    assert.equal(ev.body.budget, 2000);
+    assert.equal((await a.post('/events', { name: 'X', date: '2027-03-20', budget: 0 })).status, 400);
+    const dress = await a.post('/expenses', {
+      name: 'Vestido', category_id: expenseCategory, type: 'one_time', total_amount: 350,
+      first_due_date: '2027-03-01', installment_count: 1, frequency: null, notes: null, credit_card_id: null,
+      event_id: ev.body.id, holder_id: amanda.body.id,
+    });
+    assert.equal(dress.status, 201);
+    assert.equal(dress.body.expense.event_id, ev.body.id);
+    assert.equal(dress.body.installments[0].status, 'pending', 'despesa do evento já entra como pendente');
+    assert.equal((await b.post('/expenses', {
+      name: 'X', category_id: expenseCategory, type: 'one_time', total_amount: 1,
+      first_due_date: '2027-03-01', installment_count: 1, frequency: null, notes: null, credit_card_id: null, event_id: ev.body.id,
+    })).status, 404, 'evento de outro usuário');
+
+    const goal = await a.post('/investment-goals', {
+      name: 'Viagem', target_amount: 12000, target_date: '2028-01-01', saved_amount: 1500, monthly_contribution: 800, expected_rate: 10.5,
+    });
+    assert.equal(goal.status, 201);
+    assert.equal(goal.body.saved_amount, 1500);
+    assert.equal(goal.body.monthly_contribution, 800);
+    assert.equal(goal.body.expected_rate, 10.5);
+    assert.equal((await a.post('/investment-goals', { name: 'X', target_amount: 1, target_date: null, expected_rate: 101 })).status, 400);
+    const cleared = await a.patch(`/investment-goals/${goal.body.id}`, { monthly_contribution: null });
+    assert.equal(cleared.body.monthly_contribution, null);
+    assert.equal(cleared.body.saved_amount, 1500, 'PATCH parcial mantém o resto');
+
+    let boot = (await a.get('/bootstrap')).body;
+    assert.equal(boot.holders.length, 2);
+    assert.equal(boot.events.length, 1);
+    assert.equal((await b.get('/bootstrap')).body.holders.length, 0);
+
+    // Remover o evento mantém as despesas, só desvinculadas.
+    const removed = await a.del(`/events/${ev.body.id}`);
+    assert.deepEqual(removed.body.removed_event_ids, [ev.body.id]);
+    assert.equal(removed.body.expenses[0].event_id, null);
+    // Remover a pessoa torna os registros dela conjuntos.
+    const temp = (await a.post('/holders', { name: 'Temporária' })).body.id;
+    await a.patch(`/expenses/${dress.body.expense.id}`, { holder_id: temp });
+    assert.equal((await a.del(`/holders/${temp}`)).status, 204);
+    boot = (await a.get('/bootstrap')).body;
+    assert.equal(boot.expenses.find((e: { id: string }) => e.id === dress.body.expense.id).holder_id, null);
+    assert.equal(boot.events.length, 0);
+  });
+
+  it('sincroniza Open Finance (Pluggy simulado) com várias integrações: importa, deduplica e concilia', async () => {
     const realFetch = globalThis.fetch;
     const tx = [
       { id: 'tx-1', accountId: 'acc-bank', description: 'PIX Notebook', date: daysAfterFirstDue(1), amount: -600, type: 'DEBIT', status: 'POSTED' },
       { id: 'tx-2', accountId: 'acc-bank', description: 'Padaria', date: daysAfterFirstDue(2), amount: -15.5, type: 'DEBIT', status: 'POSTED' },
       { id: 'tx-3', accountId: 'acc-bank', description: 'Pendente', date: daysAfterFirstDue(2), amount: -1, type: 'DEBIT', status: 'PENDING' },
+      { id: 'tx-4', accountId: 'acc-bank', description: 'PIX RECEBIDO Cliente', date: daysAfterFirstDue(3), amount: 1234.56, type: 'CREDIT', status: 'POSTED' },
+      { id: 'tx-5', accountId: 'acc-bank', description: 'PAGAMENTO FATURA CARTAO', date: daysAfterFirstDue(4), amount: -500, type: 'DEBIT', status: 'POSTED', category: 'Credit card payment' },
+      { id: 'tx-6', accountId: 'acc-bank', description: 'APLICACAO CDB', date: daysAfterFirstDue(4), amount: -300, type: 'DEBIT', status: 'POSTED' },
     ];
+    const cardTx = [
+      { id: 'tx-c1', accountId: 'acc-card', description: 'Mercado', date: daysAfterFirstDue(3), amount: 120, type: 'DEBIT', status: 'POSTED' },
+    ];
+    let failSecond = false;
     globalThis.fetch = (async (input: string | URL) => {
       const url = String(input);
       const json = (data: unknown) => new Response(JSON.stringify(data), { status: 200 });
+      const second = url.includes('item-654321') || url.includes('acc-card');
+      if (second && failSecond) return new Response('{"message":"falhou"}', { status: 500 });
       if (url.endsWith('/auth')) return json({ apiKey: 'k' });
-      if (url.includes('/items/')) return json({ id: 'item-123456', status: 'UPDATED', consentExpiresAt: '2027-12-01T00:00:00Z' });
-      if (url.includes('/accounts')) return json({ results: [{ id: 'acc-bank', itemId: 'item-123456', type: 'BANK', subtype: 'CHECKING_ACCOUNT', name: 'Conta', balance: 4784.5 }] });
-      if (url.includes('/v2/transactions')) return json({ results: tx, next: null });
+      if (url.includes('/items/')) {
+        return json({ id: second ? 'item-654321' : 'item-123456', status: 'UPDATED', consentExpiresAt: '2027-12-01T00:00:00Z' });
+      }
+      if (url.includes('/accounts')) {
+        return json({
+          results: second
+            ? [{ id: 'acc-card', itemId: 'item-654321', type: 'CREDIT', subtype: 'CREDIT_CARD', name: 'Cartão Marido', number: '5555', balance: 120, creditData: { creditLimit: 8000 } }]
+            : [{ id: 'acc-bank', itemId: 'item-123456', type: 'BANK', subtype: 'CHECKING_ACCOUNT', name: 'Conta', balance: 4784.5 }],
+        });
+      }
+      if (url.includes('/v2/transactions')) return json({ results: second ? cardTx : tx, next: null });
       if (url.includes('/investments')) {
+        if (second) return json({ results: [] });
         return json({ results: [{ id: 'pinv-1', type: 'FIXED_INCOME', subtype: 'LCI', name: 'LCI Banco Y', balance: 2100, amountOriginal: 2000, date: '2026-01-05T00:00:00Z', dueDate: '2028-01-05T00:00:00Z', rate: 95, rateType: 'CDI', issuer: 'Banco Y', status: 'ACTIVE' }] });
       }
       return new Response('{}', { status: 404 });
     }) as typeof fetch;
     try {
-      assert.equal((await a.put('/integrations/pluggy', { client_id: 'client-123456', client_secret: 'secret-abcdef', item_ids: ['item-123456'] })).status, 204);
-      const status = await a.get('/integrations/pluggy');
-      assert.equal(status.body.configured, true);
-      assert.equal(JSON.stringify(status.body).includes('secret-abcdef'), false);
-      const [row] = await testDb.select().from(schema.pluggyIntegrations);
-      assert.ok(!row.client_secret_encrypted.includes('secret-abcdef'), 'segredo deve estar cifrado');
+      const first = await a.post('/integrations/pluggy', { name: 'Amanda', holder_id: null, client_id: 'client-123456', client_secret: 'secret-abcdef', item_ids: ['item-123456'] });
+      assert.equal(first.status, 201);
+      const second = await a.post('/integrations/pluggy', { name: 'Marido', holder_id: husbandId, client_id: 'client-654321', client_secret: 'secret-fedcba', item_ids: ['item-654321'] });
+      assert.equal(second.status, 201);
+      assert.equal((await a.post('/integrations/pluggy', { name: 'Dup', holder_id: null, client_id: 'client-123456', client_secret: 'secret-abcdef', item_ids: ['item-123456'] })).status, 409);
+      assert.equal((await b.post('/integrations/pluggy', { name: 'X', holder_id: husbandId, client_id: 'client-999999', client_secret: 'secret-abcdef', item_ids: ['item-999999'] })).status, 404, 'pessoa de outro usuário');
+
+      const list = await a.get('/integrations/pluggy');
+      assert.equal(list.body.length, 2);
+      assert.equal(list.body[1].holder_id, husbandId);
+      assert.equal(JSON.stringify(list.body).includes('secret-'), false);
+      const rows = await testDb.select().from(schema.pluggyIntegrations);
+      assert.ok(rows.every((r) => !r.client_secret_encrypted.includes('secret-')), 'segredos devem estar cifrados');
+      assert.equal((await b.get('/integrations/pluggy')).body.length, 0);
+      assert.equal((await b.patch(`/integrations/pluggy/${first.body.id}`, { name: 'X' })).status, 404);
 
       const accounts = await a.get('/integrations/pluggy/accounts');
-      assert.equal(accounts.body[0].linked_id, null);
-      assert.equal((await a.put('/integrations/pluggy/accounts/acc-bank', { type: 'bank', target_id: bankId })).status, 200);
+      assert.equal(accounts.body.accounts.length, 2, 'contas de todas as integrações');
+      assert.deepEqual(accounts.body.errors, []);
+      const cardAcc = accounts.body.accounts.find((x: { id: string }) => x.id === 'acc-card');
+      assert.equal(cardAcc.integration_id, second.body.id);
+      assert.equal(cardAcc.integration_name, 'Marido');
+      assert.equal((await a.put('/integrations/pluggy/accounts/acc-card', { integration_id: first.body.id, type: 'card', target_id: null, create: true })).status, 404, 'conta não pertence a essa integração');
+      const bank = await a.put('/integrations/pluggy/accounts/acc-bank', { integration_id: first.body.id, type: 'bank', target_id: bankId });
+      assert.equal(bank.status, 200);
+      assert.equal(bank.body.pluggy_integration_id, first.body.id);
+      const card = await a.put('/integrations/pluggy/accounts/acc-card', { integration_id: second.body.id, type: 'card', target_id: null, create: true });
+      assert.equal(card.body.holder_id, husbandId, 'cartão criado herda a pessoa da integração');
+      assert.equal(card.body.pluggy_integration_id, second.body.id);
 
       const s1 = await a.post('/integrations/pluggy/sync');
-      assert.equal(s1.body.imported, 2);
+      assert.equal(s1.body.imported, 5);
       assert.equal(s1.body.reconciled, 1); // PIX de 600 um dia após o vencimento → parcela 1
+      assert.equal(s1.body.bank_entries, 2, 'padaria vira despesa e o PIX recebido vira receita');
+      assert.equal(s1.body.card_expenses, 1);
+      assert.deepEqual(s1.body.errors, []);
       const s2 = await a.post('/integrations/pluggy/sync');
       assert.equal(s2.body.imported, 0, 'não duplica');
+      assert.equal(s2.body.bank_entries, 0, 'não duplica lançamentos');
+      assert.equal(s2.body.card_expenses, 0, 'não duplica compras');
       assert.equal(s1.body.investments, 1, 'importa a aplicação do banco');
       assert.equal(s2.body.investments, 0, 'não duplica aplicação');
+
+      // Uma integração com erro não impede a outra.
+      failSecond = true;
+      const s3 = await a.post('/integrations/pluggy/sync');
+      assert.equal(s3.body.errors.length, 1);
+      assert.match(s3.body.errors[0], /^Marido/);
+      const after3 = (await a.get('/integrations/pluggy')).body;
+      assert.equal(after3[0].last_error, null);
+      assert.ok(after3[1].last_error);
+      failSecond = false;
 
       const boot = (await a.get('/bootstrap')).body;
       assert.equal(boot.banks[0].current_balance, 4784.5, 'saldo vem do banco');
       const pix = boot.bank_transactions.find((t: { description: string }) => t.description === 'PIX Notebook');
       assert.equal(pix.source, 'pluggy');
       assert.ok(pix.expense_installment_id, 'conciliada com a parcela pendente');
+      const bakery = boot.expenses.find((e: { name: string }) => e.name === 'Padaria');
+      assert.ok(bakery?.imported, 'transação sem parcela vira despesa');
+      const bakeryInst = boot.expense_installments.find((p: { expense_id: string }) => p.expense_id === bakery.id);
+      assert.equal(bakeryInst.status, 'paid');
+      assert.equal(bakeryInst.bank_id, bankId);
+      const pixIn = boot.incomes.find((i: { name: string }) => i.name === 'PIX RECEBIDO Cliente');
+      assert.ok(pixIn, 'crédito sem parcela vira receita');
+      assert.equal(boot.income_installments.find((p: { income_id: string }) => p.income_id === pixIn.id).status, 'received');
+      assert.equal(boot.expenses.some((e: { name: string }) => /FATURA|APLICACAO/.test(e.name)), false, 'fatura e aplicação ficam só em movimentações');
+      assert.equal(boot.bank_transactions.filter((t: { source: string }) => t.source === 'pluggy').length, 5);
+      const market = boot.expenses.find((e: { name: string }) => e.name === 'Mercado');
+      assert.equal(market.holder_id, husbandId, 'compra importada herda a pessoa do cartão');
       const lci = boot.investments.find((i: { imported: boolean }) => i.imported);
       assert.equal(lci.type, 'fixed_income');
       assert.equal(lci.tax_exempt, true);
       assert.equal(lci.indexer, 'cdi');
       assert.equal(lci.invested_amount, 2000);
       assert.equal(lci.current_value, 2100);
+
+      // Remover uma integração desvincula só as contas dela.
+      assert.equal((await a.del(`/integrations/pluggy/${second.body.id}`)).status, 204);
+      const boot2 = (await a.get('/bootstrap')).body;
+      assert.equal(boot2.credit_cards.find((c: { id: string }) => c.id === card.body.id).pluggy_account_id, null);
+      assert.equal(boot2.banks.find((x: { id: string }) => x.id === bankId).pluggy_account_id, 'acc-bank');
+      assert.equal((await a.get('/integrations/pluggy')).body.length, 1);
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+  });
+
+  it('Binance (simulada): exige chave somente leitura e transforma saldos em investimentos cripto', async () => {
+    const realFetch = globalThis.fetch;
+    const KEY_RW = 'RW'.repeat(16);
+    const KEY_OK = 'OK'.repeat(16);
+    const KEY_BAD = 'XX'.repeat(16);
+    let spot: { asset: string; free: string; locked: string }[] = [
+      { asset: 'BTC', free: '0.01', locked: '0' },
+      { asset: 'LDBTC', free: '0.005', locked: '0' }, // cota do Earn: não pode contar duas vezes
+      { asset: 'ETH', free: '0.4', locked: '0.1' },
+      { asset: 'BRL', free: '100', locked: '0' },
+      { asset: 'SHIB', free: '10', locked: '0' }, // poeira
+    ];
+    const seen: string[] = [];
+    globalThis.fetch = (async (input: string | URL, init?: RequestInit) => {
+      const url = String(input);
+      const key = (init?.headers as Record<string, string> | undefined)?.['X-MBX-APIKEY'];
+      const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
+      if (url.startsWith('https://api.binance.com')) {
+        seen.push(url);
+        assert.match(url, /timestamp=\d+.*&signature=[0-9a-f]{64}$/);
+        if (key === KEY_BAD) return json({ code: -2015, msg: 'Invalid API-key' }, 401);
+        if (url.includes('/apiRestrictions')) {
+          return json({ enableReading: true, enableWithdrawals: false, enableSpotAndMarginTrading: key === KEY_RW });
+        }
+        if (url.includes('/api/v3/account')) return json({ balances: spot });
+        if (url.includes('/simple-earn/flexible')) return json({ rows: [{ asset: 'BTC', totalAmount: '0.005' }], total: 1 });
+        if (url.includes('/simple-earn/locked')) return json({ rows: [], total: 0 });
+        if (url.includes('get-funding-asset')) return json([]);
+      }
+      if (url.includes('data-api.binance.vision')) {
+        const sym = new URL(url).searchParams.get('symbol');
+        const prices: Record<string, string> = { BTCBRL: '400000', USDTBRL: '5', ETHUSDT: '2000', SHIBBRL: '0.0001' };
+        return prices[sym!] ? json({ price: prices[sym!] }) : json({ code: -1121 }, 400);
+      }
+      return new Response('{}', { status: 404 });
+    }) as typeof fetch;
+
+    try {
+      const bad = await a.post('/integrations/binance', { name: 'Binance', api_key: KEY_BAD, api_secret: 's'.repeat(32) });
+      assert.equal(bad.status, 400);
+      assert.match(bad.body.message, /Chave de API inválida/);
+      const rw = await a.post('/integrations/binance', { name: 'Binance', api_key: KEY_RW, api_secret: 's'.repeat(32) });
+      assert.equal(rw.status, 400);
+      assert.match(rw.body.message, /somente leitura.*negociação/);
+
+      const holder = await a.post('/holders', { name: 'Titular Binance' });
+      const ok = await a.post('/integrations/binance', { name: 'Binance', holder_id: holder.body.id, api_key: KEY_OK, api_secret: 's'.repeat(32) });
+      assert.equal(ok.status, 201);
+      assert.equal(ok.body.api_key_last4, 'OKOK');
+      assert.equal(ok.body.api_key, undefined);
+      assert.equal(ok.body.api_secret, undefined);
+      assert.ok(!JSON.stringify((await a.get('/integrations/binance')).body).includes(KEY_OK));
+      assert.equal((await a.post('/integrations/binance', { name: 'Outra', api_key: KEY_OK, api_secret: 's'.repeat(32) })).status, 409);
+
+      const s1 = await a.post('/integrations/binance/sync');
+      assert.equal(s1.status, 200);
+      assert.equal(s1.body.created, 2, 'BTC e ETH; BRL e poeira ficam de fora');
+      assert.deepEqual(s1.body.errors, []);
+      const mine = async () =>
+        (await a.get('/bootstrap')).body.investments.filter((i: { institution_name: string }) => i.institution_name === 'Binance' ) as {
+          ticker: string; quantity: number; current_value: number; invested_amount: number; active: boolean; holder_id: string; auto_quote: boolean; type: string;
+        }[];
+      const findT = (list: Awaited<ReturnType<typeof mine>>, t: string) => list.find((i) => i.ticker === t && (i as { name?: string }).name?.includes('·'));
+      let list = await mine();
+      const btc = findT(list, 'BTC')!;
+      assert.equal(btc.quantity, 0.015);
+      assert.equal(btc.current_value, 6000);
+      assert.equal(btc.invested_amount, 6000);
+      assert.equal(btc.holder_id, holder.body.id);
+      assert.equal(btc.type, 'crypto');
+      assert.equal(btc.auto_quote, true);
+      const eth = findT(list, 'ETH')!;
+      assert.equal(eth.quantity, 0.5);
+      assert.equal(eth.current_value, 5000, 'ETH cotado via USDT');
+
+      // Comprou mais BTC e vendeu todo o ETH.
+      spot = [{ asset: 'BTC', free: '0.02', locked: '0' }, { asset: 'LDBTC', free: '0.005', locked: '0' }];
+      const s2 = await a.post('/integrations/binance/sync');
+      assert.equal(s2.body.created, 0);
+      assert.equal(s2.body.closed, 1);
+      list = await mine();
+      assert.equal(findT(list, 'BTC')!.quantity, 0.025);
+      assert.equal(findT(list, 'BTC')!.current_value, 10000);
+      assert.equal(findT(list, 'BTC')!.invested_amount, 10000, 'aporte da diferença ao preço do dia');
+      assert.equal(findT(list, 'ETH')!.active, false);
+      assert.equal(findT(list, 'ETH')!.current_value, 0);
+
+      const listed = (await a.get('/integrations/binance')).body;
+      assert.ok(listed[0].last_sync_at);
+      assert.equal(listed[0].last_error, null);
+      assert.ok(seen.every((u) => !u.includes(KEY_OK)), 'a chave não vai na URL');
+
+      // Remover a conta mantém os investimentos.
+      assert.equal((await a.del(`/integrations/binance/${ok.body.id}`)).status, 204);
+      assert.equal((await a.get('/integrations/binance')).body.length, 0);
+      assert.ok(findT(await mine(), 'BTC'));
     } finally {
       globalThis.fetch = realFetch;
     }

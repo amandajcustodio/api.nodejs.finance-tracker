@@ -3,6 +3,8 @@
  *
  * Tabelas principais: users, banks, categories, credit_cards, expenses,
  * expense_installments, incomes, income_installments, bank_transactions, investments.
+ * Planejamento: holders (titulares: quem é dono de cada conta), events (gastos futuros
+ * agrupados) e investment_goals (metas, com ou sem investimentos vinculados).
  * Tabelas de apoio para segurança e integrações:
  *   - sessions             → refresh tokens (rotacionados, guardados só como hash)
  *   - pluggy_integrations  → credenciais do Meu Pluggy (segredo cifrado AES-256-GCM)
@@ -96,6 +98,23 @@ export const sessions = pgTable(
   (t) => [uniqueIndex('sessions_token_uq').on(t.token_hash), index('sessions_user_idx').on(t.user_id)],
 );
 
+// ─── Holders (titulares) ────────────────────────────────────────────────────
+/** Pessoas que dividem o app (ex.: o casal). holder_id nulo nos registros = conjunto. */
+export const holders = pgTable(
+  'holders',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    user_id: uuid('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    name: varchar('name', { length: 60 }).notNull(),
+    ...timestamps,
+  },
+  (t) => [uniqueIndex('holders_name_uq').on(t.user_id, sql`lower(${t.name})`)],
+);
+
+const holderId = () => uuid('holder_id').references(() => holders.id, { onDelete: 'set null' });
+
 // ─── Banks ──────────────────────────────────────────────────────────────────
 export const banks = pgTable(
   'banks',
@@ -108,7 +127,11 @@ export const banks = pgTable(
     initial_balance: money('initial_balance').notNull().default('0'),
     current_balance: money('current_balance').notNull().default('0'),
     active: boolean('active').notNull().default(true),
+    holder_id: holderId(),
     pluggy_account_id: varchar('pluggy_account_id', { length: 64 }),
+    pluggy_integration_id: uuid('pluggy_integration_id').references(() => pluggyIntegrations.id, {
+      onDelete: 'set null',
+    }),
     ...timestamps,
   },
   (t) => [
@@ -148,7 +171,11 @@ export const creditCards = pgTable(
     closing_day: smallint('closing_day'),
     due_day: smallint('due_day'),
     active: boolean('active').notNull().default(true),
+    holder_id: holderId(),
     pluggy_account_id: varchar('pluggy_account_id', { length: 64 }),
+    pluggy_integration_id: uuid('pluggy_integration_id').references(() => pluggyIntegrations.id, {
+      onDelete: 'set null',
+    }),
     ...timestamps,
   },
   (t) => [
@@ -172,6 +199,8 @@ export const expenses = pgTable(
       .notNull()
       .references(() => categories.id, { onDelete: 'restrict' }),
     credit_card_id: uuid('credit_card_id').references(() => creditCards.id, { onDelete: 'set null' }),
+    holder_id: holderId(),
+    event_id: uuid('event_id').references(() => events.id, { onDelete: 'set null' }),
     name: varchar('name', { length: 140 }).notNull(),
     type: entryType('type').notNull(),
     total_amount: money('total_amount').notNull(),
@@ -184,6 +213,7 @@ export const expenses = pgTable(
   },
   (t) => [
     index('expenses_user_idx').on(t.user_id),
+    index('expenses_event_idx').on(t.event_id),
     uniqueIndex('expenses_external_uq').on(t.user_id, t.external_id),
     check('expenses_amount_ck', sql`${t.total_amount} > 0`),
     check('expenses_count_ck', sql`${t.installment_count} between 1 and 480`),
@@ -223,6 +253,7 @@ export const incomes = pgTable(
     category_id: uuid('category_id')
       .notNull()
       .references(() => categories.id, { onDelete: 'restrict' }),
+    holder_id: holderId(),
     name: varchar('name', { length: 140 }).notNull(),
     type: entryType('type').notNull(),
     total_amount: money('total_amount').notNull(),
@@ -230,10 +261,12 @@ export const incomes = pgTable(
     frequency: frequency('frequency'),
     notes: text('notes'),
     active: boolean('active').notNull().default(true),
+    external_id: varchar('external_id', { length: 64 }), // transação importada (Pluggy)
     ...timestamps,
   },
   (t) => [
     index('incomes_user_idx').on(t.user_id),
+    uniqueIndex('incomes_external_uq').on(t.user_id, t.external_id),
     check('incomes_amount_ck', sql`${t.total_amount} > 0`),
     check('incomes_count_ck', sql`${t.installment_count} between 1 and 480`),
   ],
@@ -298,7 +331,11 @@ export const bankTransactions = pgTable(
 );
 
 // ─── Investments ────────────────────────────────────────────────────────────
-/** Metas de investimento (ex.: reserva de emergência). */
+/**
+ * Metas (ex.: reserva de emergência, casamento). O progresso soma o valor atual dos
+ * investimentos vinculados e o `saved_amount` (dinheiro guardado fora de investimentos).
+ * `monthly_contribution` e `expected_rate` alimentam a previsão de quando a meta é atingida.
+ */
 export const investmentGoals = pgTable(
   'investment_goals',
   {
@@ -309,10 +346,37 @@ export const investmentGoals = pgTable(
     name: varchar('name', { length: 80 }).notNull(),
     target_amount: money('target_amount').notNull(),
     target_date: date('target_date'),
+    saved_amount: money('saved_amount').notNull().default('0'),
+    monthly_contribution: money('monthly_contribution'),
+    expected_rate: numeric('expected_rate', { precision: 6, scale: 2 }), // % ao ano
     active: boolean('active').notNull().default(true),
     ...timestamps,
   },
-  (t) => [index('investment_goals_user_idx').on(t.user_id), check('investment_goals_amount_ck', sql`${t.target_amount} > 0`)],
+  (t) => [
+    index('investment_goals_user_idx').on(t.user_id),
+    check('investment_goals_amount_ck', sql`${t.target_amount} > 0`),
+    check('investment_goals_saved_ck', sql`${t.saved_amount} >= 0`),
+    check('investment_goals_monthly_ck', sql`${t.monthly_contribution} is null or ${t.monthly_contribution} >= 0`),
+    check('investment_goals_rate_ck', sql`${t.expected_rate} is null or ${t.expected_rate} between 0 and 100`),
+  ],
+);
+
+/** Eventos com gastos futuros (viagem, festa…). Os gastos são despesas com event_id. */
+export const events = pgTable(
+  'events',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    user_id: uuid('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    name: varchar('name', { length: 120 }).notNull(),
+    date: date('date').notNull(),
+    budget: money('budget'), // orçamento total planejado (opcional)
+    notes: text('notes'),
+    active: boolean('active').notNull().default(true),
+    ...timestamps,
+  },
+  (t) => [index('events_user_idx').on(t.user_id), check('events_budget_ck', sql`${t.budget} is null or ${t.budget} > 0`)],
 );
 
 /**
@@ -330,6 +394,7 @@ export const investments = pgTable(
       .references(() => users.id, { onDelete: 'cascade' }),
     bank_id: uuid('bank_id').references(() => banks.id, { onDelete: 'set null' }),
     institution_name: varchar('institution_name', { length: 80 }),
+    holder_id: holderId(),
     goal_id: uuid('goal_id').references(() => investmentGoals.id, { onDelete: 'set null' }),
     name: varchar('name', { length: 140 }).notNull(),
     type: investmentType('type').notNull(),
@@ -434,6 +499,8 @@ export const pluggyIntegrations = pgTable(
     user_id: uuid('user_id')
       .notNull()
       .references(() => users.id, { onDelete: 'cascade' }),
+    name: varchar('name', { length: 60 }).notNull().default('Principal'),
+    holder_id: holderId(),
     client_id: varchar('client_id', { length: 100 }).notNull(),
     client_secret_encrypted: text('client_secret_encrypted').notNull(),
     item_ids: jsonb('item_ids').$type<string[]>().notNull().default([]),
@@ -442,7 +509,34 @@ export const pluggyIntegrations = pgTable(
     last_error: varchar('last_error', { length: 300 }),
     ...timestamps,
   },
-  (t) => [uniqueIndex('pluggy_integrations_user_uq').on(t.user_id)],
+  (t) => [
+    index('pluggy_integrations_user_idx').on(t.user_id),
+    uniqueIndex('pluggy_integrations_client_uq').on(t.user_id, t.client_id),
+  ],
+);
+
+/** Corretora Binance (chave de API somente leitura). Os saldos viram investimentos do tipo cripto. */
+export const binanceIntegrations = pgTable(
+  'binance_integrations',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    user_id: uuid('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    name: varchar('name', { length: 60 }).notNull().default('Binance'),
+    holder_id: holderId(),
+    api_key_last4: varchar('api_key_last4', { length: 4 }).notNull(),
+    api_key_hash: varchar('api_key_hash', { length: 64 }).notNull(),
+    api_key_encrypted: text('api_key_encrypted').notNull(),
+    api_secret_encrypted: text('api_secret_encrypted').notNull(),
+    last_sync_at: timestamp('last_sync_at', { withTimezone: true }),
+    last_error: varchar('last_error', { length: 300 }),
+    ...timestamps,
+  },
+  (t) => [
+    index('binance_integrations_user_idx').on(t.user_id),
+    uniqueIndex('binance_integrations_key_uq').on(t.user_id, t.api_key_hash),
+  ],
 );
 
 // ─── Notificações ───────────────────────────────────────────────────────────

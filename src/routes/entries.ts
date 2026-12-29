@@ -27,6 +27,7 @@ import {
   ownedExpenseInstallment,
   ownedIncome,
   ownedIncomeInstallment,
+  assertHolderAndEvent,
 } from '../services/ownership.js';
 
 type Scope = z.infer<typeof scope>;
@@ -51,6 +52,7 @@ const createSchema = z.strictObject({
   installment_count: z.number().int().min(1).max(480),
   frequency: frequency.nullable(),
   notes,
+  holder_id: uuid.nullable().default(null),
 });
 
 const updateSchema = z.strictObject({
@@ -59,6 +61,7 @@ const updateSchema = z.strictObject({
   type: entryType.optional(),
   frequency: frequency.nullable().optional(),
   notes: notes.optional(),
+  holder_id: uuid.nullable().optional(),
 });
 
 const settleSchema = z.strictObject({ payment_date: isoDate, bank_id: uuid });
@@ -104,10 +107,14 @@ export const expenseRoutes = new Hono<AppEnv>()
   })
   .post('/', async (c) => {
     const userId = c.get('userId');
-    const input = await body(c, createSchema.extend({ credit_card_id: uuid.nullable() }));
+    const input = await body(
+      c,
+      createSchema.extend({ credit_card_id: uuid.nullable(), event_id: uuid.nullable().default(null) }),
+    );
     const result = await db().transaction(async (tx) => {
       await ownedCategory(tx, userId, input.category_id, 'expense');
       if (input.credit_card_id) await ownedCard(tx, userId, input.credit_card_id);
+      await assertHolderAndEvent(tx, userId, input);
       const freq = input.frequency ?? (input.type === 'fixed' ? 'monthly' : null);
       const [e] = await tx
         .insert(expenses)
@@ -115,6 +122,8 @@ export const expenseRoutes = new Hono<AppEnv>()
           user_id: userId,
           category_id: input.category_id,
           credit_card_id: input.credit_card_id,
+          holder_id: input.holder_id,
+          event_id: input.event_id,
           name: input.name,
           type: input.type,
           total_amount: money(input.total_amount),
@@ -142,8 +151,12 @@ export const expenseRoutes = new Hono<AppEnv>()
   .patch('/:id', async (c) => {
     const userId = c.get('userId');
     const id = uuid.parse(c.req.param('id'));
-    const input = await body(c, updateSchema.extend({ credit_card_id: uuid.nullable().optional() }));
+    const input = await body(
+      c,
+      updateSchema.extend({ credit_card_id: uuid.nullable().optional(), event_id: uuid.nullable().optional() }),
+    );
     await ownedExpense(db(), userId, id);
+    await assertHolderAndEvent(db(), userId, input);
     if (input.category_id) await ownedCategory(db(), userId, input.category_id, 'expense');
     if (input.credit_card_id) await ownedCard(db(), userId, input.credit_card_id);
     const [row] = await db()
@@ -152,6 +165,8 @@ export const expenseRoutes = new Hono<AppEnv>()
         name: input.name,
         category_id: input.category_id,
         credit_card_id: input.credit_card_id,
+        holder_id: input.holder_id,
+        event_id: input.event_id,
         type: input.type,
         frequency: input.frequency,
         notes: input.notes,
@@ -305,12 +320,14 @@ export const incomeRoutes = new Hono<AppEnv>()
     const input = await body(c, createSchema);
     const result = await db().transaction(async (tx) => {
       await ownedCategory(tx, userId, input.category_id, 'income');
+      await assertHolderAndEvent(tx, userId, input);
       const freq = input.frequency ?? (input.type === 'fixed' ? 'monthly' : null);
       const [i] = await tx
         .insert(incomes)
         .values({
           user_id: userId,
           category_id: input.category_id,
+          holder_id: input.holder_id,
           name: input.name,
           type: input.type,
           total_amount: money(input.total_amount),
@@ -340,12 +357,14 @@ export const incomeRoutes = new Hono<AppEnv>()
     const id = uuid.parse(c.req.param('id'));
     const input = await body(c, updateSchema);
     await ownedIncome(db(), userId, id);
+    await assertHolderAndEvent(db(), userId, input);
     if (input.category_id) await ownedCategory(db(), userId, input.category_id, 'income');
     const [row] = await db()
       .update(incomes)
       .set({
         name: input.name,
         category_id: input.category_id,
+        holder_id: input.holder_id,
         type: input.type,
         frequency: input.frequency,
         notes: input.notes,

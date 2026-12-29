@@ -1,6 +1,7 @@
 /**
  * Rotina diária (Vercel Cron, 08:00 de Brasília):
  *  1. Sincroniza o Open Finance de quem configurou o Meu Pluggy.
+ *     Sincroniza os saldos das contas Binance.
  *  2. Atualiza as cotações dos investimentos com cotação automática.
  *  3. Avisa sobre investimentos que vencem em 7 dias ou hoje.
  *  4. Envia um resumo push com o que vence hoje, amanhã e o que está atrasado.
@@ -8,12 +9,13 @@
 import { and, eq, inArray, isNull, lte, sql } from 'drizzle-orm';
 import { Hono } from 'hono';
 import { db } from '../db/client.js';
-import { expenseInstallments, expenses, incomeInstallments, incomes, investments, pluggyIntegrations, users } from '../db/schema.js';
+import { expenseInstallments, expenses, incomeInstallments, incomes, binanceIntegrations, investments, pluggyIntegrations, users } from '../db/schema.js';
 import { env } from '../env.js';
 import { safeEqual } from '../lib/crypto.js';
 import { HttpError } from '../lib/errors.js';
 import { todayBR } from '../lib/finance.js';
 import { claimNotification, releaseNotification, sendToUser } from '../services/notifications.js';
+import { syncBinance } from '../services/binance-sync.js';
 import { syncUser } from '../services/pluggy-sync.js';
 import { refreshQuotes } from '../services/quotes.js';
 
@@ -29,7 +31,8 @@ export const cronRoutes = new Hono().get('/daily', async (c) => {
   const report = { synced: 0, quoted: 0, notified: 0, errors: 0 };
 
   // 1) Open Finance
-  const integrations = await db().select({ user_id: pluggyIntegrations.user_id }).from(pluggyIntegrations);
+  // Um usuário pode ter várias integrações: syncUser cuida de todas de uma vez.
+  const integrations = await db().selectDistinct({ user_id: pluggyIntegrations.user_id }).from(pluggyIntegrations);
   for (const { user_id } of integrations) {
     try {
       const s = await syncUser(user_id);
@@ -43,6 +46,18 @@ export const cronRoutes = new Hono().get('/daily', async (c) => {
           tag: 'sync',
         });
       }
+    } catch {
+      report.errors++;
+    }
+  }
+
+  // 1b) Binance
+  const binanceUsers = await db().selectDistinct({ user_id: binanceIntegrations.user_id }).from(binanceIntegrations);
+  for (const { user_id } of binanceUsers) {
+    try {
+      const b = await syncBinance(user_id);
+      report.synced++;
+      if (b.errors.length) report.errors++;
     } catch {
       report.errors++;
     }

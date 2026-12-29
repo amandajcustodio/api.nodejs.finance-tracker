@@ -41,6 +41,8 @@ export interface PluggyTransaction {
   amount: number;
   type: 'DEBIT' | 'CREDIT';
   status?: 'PENDING' | 'POSTED';
+  /** Categoria do Open Finance (em inglês), ex.: "Credit card payment". */
+  category?: string | null;
   creditCardMetadata?: { installmentNumber?: number; totalInstallments?: number; purchaseDate?: string } | null;
 }
 
