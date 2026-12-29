@@ -9,7 +9,7 @@ import { amount, day, name, signedAmount, uuid } from '../http/validation.js';
 import { conflict, notFound } from '../lib/errors.js';
 import { money } from '../lib/finance.js';
 import { toBank, toCard, toCategory } from '../lib/mappers.js';
-import { ownedBank } from '../services/ownership.js';
+import { ownedBank, ownedHolder } from '../services/ownership.js';
 
 // ─── Banks ──────────────────────────────────────────────────────────────────
 export const bankRoutes = new Hono<AppEnv>()
@@ -22,11 +22,16 @@ export const bankRoutes = new Hono<AppEnv>()
     return c.json(rows.map(toBank));
   })
   .post('/', async (c) => {
-    const input = await body(c, z.strictObject({ name: name(120), initial_balance: signedAmount }));
+    const input = await body(
+      c,
+      z.strictObject({ name: name(120), initial_balance: signedAmount, holder_id: uuid.nullable().default(null) }),
+    );
+    if (input.holder_id) await ownedHolder(db(), c.get('userId'), input.holder_id);
     const [row] = await db()
       .insert(banks)
       .values({
         user_id: c.get('userId'),
+        holder_id: input.holder_id,
         name: input.name,
         initial_balance: money(input.initial_balance),
         current_balance: money(input.initial_balance),
@@ -36,11 +41,19 @@ export const bankRoutes = new Hono<AppEnv>()
   })
   .patch('/:id', async (c) => {
     const id = uuid.parse(c.req.param('id'));
-    const input = await body(c, z.strictObject({ name: name(120).optional(), active: z.boolean().optional() }));
+    const input = await body(
+      c,
+      z.strictObject({
+        name: name(120).optional(),
+        active: z.boolean().optional(),
+        holder_id: uuid.nullable().optional(),
+      }),
+    );
     await ownedBank(db(), c.get('userId'), id);
+    if (input.holder_id) await ownedHolder(db(), c.get('userId'), input.holder_id);
     const [row] = await db()
       .update(banks)
-      .set({ name: input.name, active: input.active, updated_at: new Date() })
+      .set({ name: input.name, active: input.active, holder_id: input.holder_id, updated_at: new Date() })
       .where(and(eq(banks.id, id), eq(banks.user_id, c.get('userId'))))
       .returning();
     return c.json(toBank(row));
@@ -113,6 +126,7 @@ const cardFields = {
   bank_id: uuid.nullable(),
   closing_day: day.nullable(),
   due_day: day.nullable(),
+  holder_id: uuid.nullable(),
 };
 
 const lastDigits = (n: number | null | undefined) =>
@@ -129,13 +143,15 @@ export const creditCardRoutes = new Hono<AppEnv>()
   })
   .post('/', async (c) => {
     const userId = c.get('userId');
-    const input = await body(c, z.strictObject(cardFields));
+    const input = await body(c, z.strictObject({ ...cardFields, holder_id: cardFields.holder_id.default(null) }));
     if (input.bank_id) await ownedBank(db(), userId, input.bank_id);
+    if (input.holder_id) await ownedHolder(db(), userId, input.holder_id);
     const [row] = await db()
       .insert(creditCards)
       .values({
         user_id: userId,
         bank_id: input.bank_id,
+        holder_id: input.holder_id,
         nickname: input.nickname,
         last_digits: lastDigits(input.number),
         credit_limit: input.limit === null ? null : money(input.limit),
@@ -150,10 +166,12 @@ export const creditCardRoutes = new Hono<AppEnv>()
     const userId = c.get('userId');
     const input = await body(c, z.strictObject({ ...cardFields, active: z.boolean() }).partial());
     if (input.bank_id) await ownedBank(db(), userId, input.bank_id);
+    if (input.holder_id) await ownedHolder(db(), userId, input.holder_id);
     const [row] = await db()
       .update(creditCards)
       .set({
         bank_id: input.bank_id,
+        holder_id: input.holder_id,
         nickname: input.nickname,
         last_digits: lastDigits(input.number),
         credit_limit: input.limit === undefined ? undefined : input.limit === null ? null : money(input.limit),

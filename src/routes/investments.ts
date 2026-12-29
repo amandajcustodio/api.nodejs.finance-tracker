@@ -29,7 +29,7 @@ import {
 import { badRequest } from '../lib/errors.js';
 import { money, todayBR } from '../lib/finance.js';
 import { toGoal, toInvestment, toTarget } from '../lib/mappers.js';
-import { ownedBank, ownedGoal, ownedInvestment } from '../services/ownership.js';
+import { ownedBank, ownedGoal, ownedHolder, ownedInvestment } from '../services/ownership.js';
 import { addMovement, removeMovement, setCurrentValue, type PortfolioChanges } from '../services/portfolio.js';
 import { QUOTABLE_TYPES, refreshQuotes } from '../services/quotes.js';
 
@@ -47,6 +47,7 @@ const detailFields = {
   bank_id: uuid.nullable(),
   institution_name: z.string().trim().max(80).nullable(),
   goal_id: uuid.nullable(),
+  holder_id: uuid.nullable(),
   start_date: isoDate,
   maturity_date: isoDate.nullable(),
   indexer: investmentIndexer.nullable(),
@@ -72,8 +73,12 @@ function assertDates(start: string, maturity: string | null) {
   if (maturity && maturity < start) throw badRequest('O vencimento deve ser depois da data da aplicação.');
 }
 
-async function assertRefs(userId: string, input: { bank_id?: string | null; goal_id?: string | null }) {
+async function assertRefs(
+  userId: string,
+  input: { bank_id?: string | null; goal_id?: string | null; holder_id?: string | null },
+) {
   if (input.bank_id) await ownedBank(db(), userId, input.bank_id);
+  if (input.holder_id) await ownedHolder(db(), userId, input.holder_id);
   if (input.goal_id) await ownedGoal(db(), userId, input.goal_id);
 }
 
@@ -101,6 +106,7 @@ export const investmentRoutes = new Hono<AppEnv>()
       c,
       z.strictObject({
         ...detailFields,
+        holder_id: detailFields.holder_id.default(null),
         invested_amount: amount,
         current_value: currentValue.nullable(),
         quantity: quantity.nullable(),
@@ -203,14 +209,46 @@ export const investmentRoutes = new Hono<AppEnv>()
   });
 
 // ─── Metas ──────────────────────────────────────────────────────────────────
-const goalFields = { name: name(80), target_amount: amount, target_date: isoDate.nullable() };
+const goalFields = {
+  name: name(80),
+  target_amount: amount,
+  target_date: isoDate.nullable(),
+  /** Valor já guardado fora dos investimentos vinculados (ex.: dinheiro em conta). */
+  saved_amount: z.number().finite().min(0).max(999_999_999.99),
+  /** Quanto se pretende guardar por mês — base da previsão de quando a meta será atingida. */
+  monthly_contribution: z.number().finite().min(0).max(999_999_999.99).nullable(),
+  /** Rentabilidade esperada (% ao ano) usada na projeção. */
+  expected_rate: z.number().finite().min(0).max(100).nullable(),
+};
+
+const goalValues = (input: Partial<z.infer<z.ZodObject<typeof goalFields>>>) => ({
+  ...input,
+  target_amount: input.target_amount === undefined ? undefined : money(input.target_amount),
+  saved_amount: input.saved_amount === undefined ? undefined : money(input.saved_amount),
+  monthly_contribution:
+    input.monthly_contribution === undefined || input.monthly_contribution === null
+      ? input.monthly_contribution
+      : money(input.monthly_contribution),
+  expected_rate:
+    input.expected_rate === undefined || input.expected_rate === null
+      ? input.expected_rate
+      : input.expected_rate.toFixed(2),
+});
 
 export const investmentGoalRoutes = new Hono<AppEnv>()
   .post('/', async (c) => {
-    const input = await body(c, z.strictObject(goalFields));
+    const input = await body(
+      c,
+      z.strictObject({
+        ...goalFields,
+        saved_amount: goalFields.saved_amount.default(0),
+        monthly_contribution: goalFields.monthly_contribution.default(null),
+        expected_rate: goalFields.expected_rate.default(null),
+      }),
+    );
     const [row] = await db()
       .insert(investmentGoals)
-      .values({ ...input, user_id: c.get('userId'), target_amount: money(input.target_amount) })
+      .values({ ...goalValues(input), name: input.name, user_id: c.get('userId'), target_amount: money(input.target_amount) })
       .returning();
     return c.json(toGoal(row), 201);
   })
@@ -221,11 +259,7 @@ export const investmentGoalRoutes = new Hono<AppEnv>()
     await ownedGoal(db(), userId, id);
     const [row] = await db()
       .update(investmentGoals)
-      .set({
-        ...input,
-        target_amount: input.target_amount === undefined ? undefined : money(input.target_amount),
-        updated_at: new Date(),
-      })
+      .set({ ...goalValues(input), active: input.active, updated_at: new Date() })
       .where(and(eq(investmentGoals.id, id), eq(investmentGoals.user_id, userId)))
       .returning();
     return c.json(toGoal(row));

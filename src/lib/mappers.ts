@@ -30,6 +30,8 @@ export const toBank = (b: Row<typeof s.banks>) => ({
   current_balance: Number(b.current_balance),
   active: b.active,
   pluggy_account_id: b.pluggy_account_id,
+  pluggy_integration_id: b.pluggy_integration_id,
+  holder_id: b.holder_id,
 });
 
 export const toCategory = (c: Row<typeof s.categories>) => ({
@@ -55,6 +57,8 @@ export const toCard = (c: Row<typeof s.creditCards>) => ({
   closing_day: c.closing_day,
   due_day: c.due_day,
   pluggy_account_id: c.pluggy_account_id,
+  pluggy_integration_id: c.pluggy_integration_id,
+  holder_id: c.holder_id,
 });
 
 export const toExpense = (e: Row<typeof s.expenses>) => ({
@@ -62,6 +66,8 @@ export const toExpense = (e: Row<typeof s.expenses>) => ({
   user_id: e.user_id,
   category_id: e.category_id,
   credit_card_id: e.credit_card_id,
+  holder_id: e.holder_id,
+  event_id: e.event_id,
   created_at: iso(e.created_at)!,
   updated_at: iso(e.updated_at)!,
   name: e.name,
@@ -78,6 +84,7 @@ export const toIncome = (i: Row<typeof s.incomes>) => ({
   id: i.id,
   user_id: i.user_id,
   category_id: i.category_id,
+  holder_id: i.holder_id,
   created_at: iso(i.created_at)!,
   updated_at: iso(i.updated_at)!,
   name: i.name,
@@ -121,6 +128,7 @@ export const toInvestment = (i: Row<typeof s.investments>) => ({
   bank_id: i.bank_id,
   institution_name: i.institution_name,
   goal_id: i.goal_id,
+  holder_id: i.holder_id,
   created_at: iso(i.created_at)!,
   updated_at: iso(i.updated_at)!,
   name: i.name,
@@ -175,6 +183,9 @@ export const toGoal = (g: Row<typeof s.investmentGoals>) => ({
   name: g.name,
   target_amount: Number(g.target_amount),
   target_date: g.target_date,
+  saved_amount: Number(g.saved_amount),
+  monthly_contribution: num(g.monthly_contribution),
+  expected_rate: num(g.expected_rate),
   active: g.active,
 });
 
@@ -196,4 +207,36 @@ export const toTransaction = (t: Row<typeof s.bankTransactions>) => ({
   transaction_date: iso(t.transaction_date)!,
   description: t.description,
   source: t.source,
+});
+
+export const toHolder = (h: Row<typeof s.holders>) => ({
+  id: h.id,
+  user_id: h.user_id,
+  created_at: iso(h.created_at)!,
+  updated_at: iso(h.updated_at)!,
+  name: h.name,
+});
+
+export const toEvent = (e: Row<typeof s.events>) => ({
+  id: e.id,
+  user_id: e.user_id,
+  created_at: iso(e.created_at)!,
+  updated_at: iso(e.updated_at)!,
+  name: e.name,
+  date: e.date,
+  budget: num(e.budget),
+  notes: e.notes,
+  active: e.active,
+});
+
+/** Estado de uma integração Pluggy — nunca inclui o client secret. */
+export const toPluggyIntegration = (p: Row<typeof s.pluggyIntegrations>) => ({
+  id: p.id,
+  name: p.name,
+  holder_id: p.holder_id,
+  client_id: p.client_id,
+  item_ids: p.item_ids,
+  consent_expires_at: iso(p.consent_expires_at),
+  last_sync_at: iso(p.last_sync_at),
+  last_error: p.last_error,
 });

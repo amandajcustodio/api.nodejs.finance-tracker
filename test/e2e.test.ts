@@ -118,6 +118,7 @@ describe('API', () => {
   let expenseId = '';
   let installments: { id: string; amount: number; status: string }[] = [];
   let investmentId = '';
+  let husbandId = '';
 
   it('rejeita login inválido sem revelar se o e-mail existe', async () => {
     const r1 = await a.post('/auth/login', { email: 'naoexiste@teste.com', password: 'x' });
@@ -380,56 +381,175 @@ describe('API', () => {
     assert.equal((await a.patch(`/investments/${investmentId}`, { active: false })).body.investments[0].active, false);
   });
 
-  it('sincroniza Open Finance (Pluggy simulado): importa, deduplica e concilia', async () => {
+  it('pessoas, eventos com despesas pendentes e metas com previsão', async () => {
+    const amanda = await a.post('/holders', { name: 'Amanda' });
+    assert.equal(amanda.status, 201);
+    husbandId = (await a.post('/holders', { name: 'Marido' })).body.id;
+    assert.equal((await a.post('/holders', { name: 'marido' })).status, 409, 'nome repetido');
+    assert.equal((await b.patch(`/holders/${husbandId}`, { name: 'X' })).status, 404, 'pessoa de outro usuário');
+
+    const bank = await a.patch(`/banks/${bankId}`, { holder_id: amanda.body.id });
+    assert.equal(bank.body.holder_id, amanda.body.id);
+    assert.equal((await b.post('/banks', { name: 'X', initial_balance: 0, holder_id: husbandId })).status, 404);
+    const income = await a.post('/incomes', {
+      name: 'Salário Marido', category_id: incomeCategory, type: 'fixed', total_amount: 5000,
+      first_due_date: '2027-01-05', installment_count: 1, frequency: 'monthly', notes: null, holder_id: husbandId,
+    });
+    assert.equal(income.body.income.holder_id, husbandId);
+
+    const ev = await a.post('/events', { name: 'Casamento da prima', date: '2027-03-20', budget: 2000 });
+    assert.equal(ev.status, 201);
+    assert.equal(ev.body.budget, 2000);
+    assert.equal((await a.post('/events', { name: 'X', date: '2027-03-20', budget: 0 })).status, 400);
+    const dress = await a.post('/expenses', {
+      name: 'Vestido', category_id: expenseCategory, type: 'one_time', total_amount: 350,
+      first_due_date: '2027-03-01', installment_count: 1, frequency: null, notes: null, credit_card_id: null,
+      event_id: ev.body.id, holder_id: amanda.body.id,
+    });
+    assert.equal(dress.status, 201);
+    assert.equal(dress.body.expense.event_id, ev.body.id);
+    assert.equal(dress.body.installments[0].status, 'pending', 'despesa do evento já entra como pendente');
+    assert.equal((await b.post('/expenses', {
+      name: 'X', category_id: expenseCategory, type: 'one_time', total_amount: 1,
+      first_due_date: '2027-03-01', installment_count: 1, frequency: null, notes: null, credit_card_id: null, event_id: ev.body.id,
+    })).status, 404, 'evento de outro usuário');
+
+    const goal = await a.post('/investment-goals', {
+      name: 'Viagem', target_amount: 12000, target_date: '2028-01-01', saved_amount: 1500, monthly_contribution: 800, expected_rate: 10.5,
+    });
+    assert.equal(goal.status, 201);
+    assert.equal(goal.body.saved_amount, 1500);
+    assert.equal(goal.body.monthly_contribution, 800);
+    assert.equal(goal.body.expected_rate, 10.5);
+    assert.equal((await a.post('/investment-goals', { name: 'X', target_amount: 1, target_date: null, expected_rate: 101 })).status, 400);
+    const cleared = await a.patch(`/investment-goals/${goal.body.id}`, { monthly_contribution: null });
+    assert.equal(cleared.body.monthly_contribution, null);
+    assert.equal(cleared.body.saved_amount, 1500, 'PATCH parcial mantém o resto');
+
+    let boot = (await a.get('/bootstrap')).body;
+    assert.equal(boot.holders.length, 2);
+    assert.equal(boot.events.length, 1);
+    assert.equal((await b.get('/bootstrap')).body.holders.length, 0);
+
+    // Remover o evento mantém as despesas, só desvinculadas.
+    const removed = await a.del(`/events/${ev.body.id}`);
+    assert.deepEqual(removed.body.removed_event_ids, [ev.body.id]);
+    assert.equal(removed.body.expenses[0].event_id, null);
+    // Remover a pessoa torna os registros dela conjuntos.
+    const temp = (await a.post('/holders', { name: 'Temporária' })).body.id;
+    await a.patch(`/expenses/${dress.body.expense.id}`, { holder_id: temp });
+    assert.equal((await a.del(`/holders/${temp}`)).status, 204);
+    boot = (await a.get('/bootstrap')).body;
+    assert.equal(boot.expenses.find((e: { id: string }) => e.id === dress.body.expense.id).holder_id, null);
+    assert.equal(boot.events.length, 0);
+  });
+
+  it('sincroniza Open Finance (Pluggy simulado) com várias integrações: importa, deduplica e concilia', async () => {
     const realFetch = globalThis.fetch;
     const tx = [
       { id: 'tx-1', accountId: 'acc-bank', description: 'PIX Notebook', date: daysAfterFirstDue(1), amount: -600, type: 'DEBIT', status: 'POSTED' },
       { id: 'tx-2', accountId: 'acc-bank', description: 'Padaria', date: daysAfterFirstDue(2), amount: -15.5, type: 'DEBIT', status: 'POSTED' },
       { id: 'tx-3', accountId: 'acc-bank', description: 'Pendente', date: daysAfterFirstDue(2), amount: -1, type: 'DEBIT', status: 'PENDING' },
     ];
+    const cardTx = [
+      { id: 'tx-c1', accountId: 'acc-card', description: 'Mercado', date: daysAfterFirstDue(3), amount: 120, type: 'DEBIT', status: 'POSTED' },
+    ];
+    let failSecond = false;
     globalThis.fetch = (async (input: string | URL) => {
       const url = String(input);
       const json = (data: unknown) => new Response(JSON.stringify(data), { status: 200 });
+      const second = url.includes('item-654321') || url.includes('acc-card');
+      if (second && failSecond) return new Response('{"message":"falhou"}', { status: 500 });
       if (url.endsWith('/auth')) return json({ apiKey: 'k' });
-      if (url.includes('/items/')) return json({ id: 'item-123456', status: 'UPDATED', consentExpiresAt: '2027-12-01T00:00:00Z' });
-      if (url.includes('/accounts')) return json({ results: [{ id: 'acc-bank', itemId: 'item-123456', type: 'BANK', subtype: 'CHECKING_ACCOUNT', name: 'Conta', balance: 4784.5 }] });
-      if (url.includes('/v2/transactions')) return json({ results: tx, next: null });
+      if (url.includes('/items/')) {
+        return json({ id: second ? 'item-654321' : 'item-123456', status: 'UPDATED', consentExpiresAt: '2027-12-01T00:00:00Z' });
+      }
+      if (url.includes('/accounts')) {
+        return json({
+          results: second
+            ? [{ id: 'acc-card', itemId: 'item-654321', type: 'CREDIT', subtype: 'CREDIT_CARD', name: 'Cartão Marido', number: '5555', balance: 120, creditData: { creditLimit: 8000 } }]
+            : [{ id: 'acc-bank', itemId: 'item-123456', type: 'BANK', subtype: 'CHECKING_ACCOUNT', name: 'Conta', balance: 4784.5 }],
+        });
+      }
+      if (url.includes('/v2/transactions')) return json({ results: second ? cardTx : tx, next: null });
       if (url.includes('/investments')) {
+        if (second) return json({ results: [] });
         return json({ results: [{ id: 'pinv-1', type: 'FIXED_INCOME', subtype: 'LCI', name: 'LCI Banco Y', balance: 2100, amountOriginal: 2000, date: '2026-01-05T00:00:00Z', dueDate: '2028-01-05T00:00:00Z', rate: 95, rateType: 'CDI', issuer: 'Banco Y', status: 'ACTIVE' }] });
       }
       return new Response('{}', { status: 404 });
     }) as typeof fetch;
     try {
-      assert.equal((await a.put('/integrations/pluggy', { client_id: 'client-123456', client_secret: 'secret-abcdef', item_ids: ['item-123456'] })).status, 204);
-      const status = await a.get('/integrations/pluggy');
-      assert.equal(status.body.configured, true);
-      assert.equal(JSON.stringify(status.body).includes('secret-abcdef'), false);
-      const [row] = await testDb.select().from(schema.pluggyIntegrations);
-      assert.ok(!row.client_secret_encrypted.includes('secret-abcdef'), 'segredo deve estar cifrado');
+      const first = await a.post('/integrations/pluggy', { name: 'Amanda', holder_id: null, client_id: 'client-123456', client_secret: 'secret-abcdef', item_ids: ['item-123456'] });
+      assert.equal(first.status, 201);
+      const second = await a.post('/integrations/pluggy', { name: 'Marido', holder_id: husbandId, client_id: 'client-654321', client_secret: 'secret-fedcba', item_ids: ['item-654321'] });
+      assert.equal(second.status, 201);
+      assert.equal((await a.post('/integrations/pluggy', { name: 'Dup', holder_id: null, client_id: 'client-123456', client_secret: 'secret-abcdef', item_ids: ['item-123456'] })).status, 409);
+      assert.equal((await b.post('/integrations/pluggy', { name: 'X', holder_id: husbandId, client_id: 'client-999999', client_secret: 'secret-abcdef', item_ids: ['item-999999'] })).status, 404, 'pessoa de outro usuário');
+
+      const list = await a.get('/integrations/pluggy');
+      assert.equal(list.body.length, 2);
+      assert.equal(list.body[1].holder_id, husbandId);
+      assert.equal(JSON.stringify(list.body).includes('secret-'), false);
+      const rows = await testDb.select().from(schema.pluggyIntegrations);
+      assert.ok(rows.every((r) => !r.client_secret_encrypted.includes('secret-')), 'segredos devem estar cifrados');
+      assert.equal((await b.get('/integrations/pluggy')).body.length, 0);
+      assert.equal((await b.patch(`/integrations/pluggy/${first.body.id}`, { name: 'X' })).status, 404);
 
       const accounts = await a.get('/integrations/pluggy/accounts');
-      assert.equal(accounts.body[0].linked_id, null);
-      assert.equal((await a.put('/integrations/pluggy/accounts/acc-bank', { type: 'bank', target_id: bankId })).status, 200);
+      assert.equal(accounts.body.accounts.length, 2, 'contas de todas as integrações');
+      assert.deepEqual(accounts.body.errors, []);
+      const cardAcc = accounts.body.accounts.find((x: { id: string }) => x.id === 'acc-card');
+      assert.equal(cardAcc.integration_id, second.body.id);
+      assert.equal(cardAcc.integration_name, 'Marido');
+      assert.equal((await a.put('/integrations/pluggy/accounts/acc-card', { integration_id: first.body.id, type: 'card', target_id: null, create: true })).status, 404, 'conta não pertence a essa integração');
+      const bank = await a.put('/integrations/pluggy/accounts/acc-bank', { integration_id: first.body.id, type: 'bank', target_id: bankId });
+      assert.equal(bank.status, 200);
+      assert.equal(bank.body.pluggy_integration_id, first.body.id);
+      const card = await a.put('/integrations/pluggy/accounts/acc-card', { integration_id: second.body.id, type: 'card', target_id: null, create: true });
+      assert.equal(card.body.holder_id, husbandId, 'cartão criado herda a pessoa da integração');
+      assert.equal(card.body.pluggy_integration_id, second.body.id);
 
       const s1 = await a.post('/integrations/pluggy/sync');
       assert.equal(s1.body.imported, 2);
       assert.equal(s1.body.reconciled, 1); // PIX de 600 um dia após o vencimento → parcela 1
+      assert.equal(s1.body.card_expenses, 1);
+      assert.deepEqual(s1.body.errors, []);
       const s2 = await a.post('/integrations/pluggy/sync');
       assert.equal(s2.body.imported, 0, 'não duplica');
+      assert.equal(s2.body.card_expenses, 0, 'não duplica compras');
       assert.equal(s1.body.investments, 1, 'importa a aplicação do banco');
       assert.equal(s2.body.investments, 0, 'não duplica aplicação');
+
+      // Uma integração com erro não impede a outra.
+      failSecond = true;
+      const s3 = await a.post('/integrations/pluggy/sync');
+      assert.equal(s3.body.errors.length, 1);
+      assert.match(s3.body.errors[0], /^Marido/);
+      const after3 = (await a.get('/integrations/pluggy')).body;
+      assert.equal(after3[0].last_error, null);
+      assert.ok(after3[1].last_error);
+      failSecond = false;
 
       const boot = (await a.get('/bootstrap')).body;
       assert.equal(boot.banks[0].current_balance, 4784.5, 'saldo vem do banco');
       const pix = boot.bank_transactions.find((t: { description: string }) => t.description === 'PIX Notebook');
       assert.equal(pix.source, 'pluggy');
       assert.ok(pix.expense_installment_id, 'conciliada com a parcela pendente');
+      const market = boot.expenses.find((e: { name: string }) => e.name === 'Mercado');
+      assert.equal(market.holder_id, husbandId, 'compra importada herda a pessoa do cartão');
       const lci = boot.investments.find((i: { imported: boolean }) => i.imported);
       assert.equal(lci.type, 'fixed_income');
       assert.equal(lci.tax_exempt, true);
       assert.equal(lci.indexer, 'cdi');
       assert.equal(lci.invested_amount, 2000);
       assert.equal(lci.current_value, 2100);
+
+      // Remover uma integração desvincula só as contas dela.
+      assert.equal((await a.del(`/integrations/pluggy/${second.body.id}`)).status, 204);
+      const boot2 = (await a.get('/bootstrap')).body;
+      assert.equal(boot2.credit_cards.find((c: { id: string }) => c.id === card.body.id).pluggy_account_id, null);
+      assert.equal(boot2.banks.find((x: { id: string }) => x.id === bankId).pluggy_account_id, 'acc-bank');
+      assert.equal((await a.get('/integrations/pluggy')).body.length, 1);
     } finally {
       globalThis.fetch = realFetch;
     }

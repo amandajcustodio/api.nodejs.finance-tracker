@@ -6,6 +6,8 @@ import { and, eq } from 'drizzle-orm';
 import type { DbOrTx } from '../db/client.js';
 import {
   banks,
+  events,
+  holders,
   investmentGoals,
   investmentMovements,
   investments,
@@ -103,4 +105,26 @@ export async function ownedGoal(tx: DbOrTx, userId: string, id: string) {
     .where(and(eq(investmentGoals.id, id), eq(investmentGoals.user_id, userId)));
   if (!row) throw notFound('Meta');
   return row;
+}
+
+export async function ownedHolder(tx: DbOrTx, userId: string, id: string) {
+  const [row] = await tx.select().from(holders).where(and(eq(holders.id, id), eq(holders.user_id, userId)));
+  if (!row) throw notFound('Pessoa');
+  return row;
+}
+
+export async function ownedEvent(tx: DbOrTx, userId: string, id: string) {
+  const [row] = await tx.select().from(events).where(and(eq(events.id, id), eq(events.user_id, userId)));
+  if (!row) throw notFound('Evento');
+  return row;
+}
+
+/** Confere os ids opcionais de pessoa e evento recebidos num lançamento. */
+export async function assertHolderAndEvent(
+  tx: DbOrTx,
+  userId: string,
+  input: { holder_id?: string | null; event_id?: string | null },
+) {
+  if (input.holder_id) await ownedHolder(tx, userId, input.holder_id);
+  if (input.event_id) await ownedEvent(tx, userId, input.event_id);
 }

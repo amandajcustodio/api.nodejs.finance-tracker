@@ -29,7 +29,8 @@ export const cronRoutes = new Hono().get('/daily', async (c) => {
   const report = { synced: 0, quoted: 0, notified: 0, errors: 0 };
 
   // 1) Open Finance
-  const integrations = await db().select({ user_id: pluggyIntegrations.user_id }).from(pluggyIntegrations);
+  // Um usuário pode ter várias integrações: syncUser cuida de todas de uma vez.
+  const integrations = await db().selectDistinct({ user_id: pluggyIntegrations.user_id }).from(pluggyIntegrations);
   for (const { user_id } of integrations) {
     try {
       const s = await syncUser(user_id);

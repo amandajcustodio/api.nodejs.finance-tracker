@@ -17,7 +17,7 @@
  *   - cada compra vira uma despesa one_time no cartão, categoria "Importado", com vencimento
  *     na data da fatura (calculada pelos dias de fechamento/vencimento do cartão).
  */
-import { and, between, eq, isNull, sql } from 'drizzle-orm';
+import { and, asc, between, eq, isNull, sql } from 'drizzle-orm';
 import { db, type Tx } from '../db/client.js';
 import {
   bankTransactions,
@@ -53,18 +53,28 @@ const addDays = (d: string, n: number) =>
 const toBrazilDate = (iso: string) =>
   new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Sao_Paulo' }).format(new Date(iso));
 
-export async function pluggyClientFor(userId: string) {
-  const [cfg] = await db().select().from(pluggyIntegrations).where(eq(pluggyIntegrations.user_id, userId));
-  if (!cfg) return null;
-  return { cfg, client: new PluggyClient(cfg.client_id, decrypt(cfg.client_secret_encrypted)) };
+export async function pluggyClientsFor(userId: string) {
+  const rows = await db()
+    .select()
+    .from(pluggyIntegrations)
+    .where(eq(pluggyIntegrations.user_id, userId))
+    .orderBy(asc(pluggyIntegrations.created_at));
+  return rows.map((cfg) => ({ cfg, client: new PluggyClient(cfg.client_id, decrypt(cfg.client_secret_encrypted)) }));
 }
 
+type Integration = Awaited<ReturnType<typeof pluggyClientsFor>>[number];
+
+/** Sincroniza todas as integrações do usuário; o erro de uma não interrompe as outras. */
 export async function syncUser(userId: string): Promise<SyncSummary> {
   const summary: SyncSummary = { accounts: 0, imported: 0, reconciled: 0, card_expenses: 0, investments: 0, errors: [] };
-  const found = await pluggyClientFor(userId);
-  if (!found) return summary;
-  const { cfg, client } = found;
+  for (const integration of await pluggyClientsFor(userId)) {
+    await syncIntegration(userId, integration, summary);
+  }
+  return summary;
+}
 
+async function syncIntegration(userId: string, { cfg, client }: Integration, summary: SyncSummary) {
+  const errors: string[] = [];
   const from = cfg.last_sync_at
     ? addDays(cfg.last_sync_at.toISOString().slice(0, 10), -10)
     : addDays(todayBR(), -90);
@@ -79,7 +89,7 @@ export async function syncUser(userId: string): Promise<SyncSummary> {
         if (!consent || exp < consent) consent = exp;
       }
       if (item.status === 'LOGIN_ERROR') {
-        summary.errors.push(`Conexão ${item.connector?.name ?? itemId}: autorização expirada — renove no Meu Pluggy.`);
+        errors.push(`Conexão ${item.connector?.name ?? itemId}: autorização expirada — renove no Meu Pluggy.`);
         continue;
       }
       for (const acc of await client.getAccounts(itemId)) {
@@ -88,25 +98,25 @@ export async function syncUser(userId: string): Promise<SyncSummary> {
         else if (acc.type === 'CREDIT') await syncCardAccount(userId, client, acc, from, to, summary);
       }
       try {
-        for (const inv of await client.getInvestments(itemId)) await syncInvestment(userId, inv, summary);
+        for (const inv of await client.getInvestments(itemId)) await syncInvestment(userId, cfg.holder_id, inv, summary);
       } catch (err) {
-        summary.errors.push(`Investimentos da conexão ${itemId}: ${(err as Error).message}`.slice(0, 200));
+        errors.push(`Investimentos da conexão ${itemId}: ${(err as Error).message}`.slice(0, 200));
       }
     } catch (err) {
-      summary.errors.push(`Conexão ${itemId}: ${(err as Error).message}`.slice(0, 200));
+      errors.push(`Conexão ${itemId}: ${(err as Error).message}`.slice(0, 200));
     }
   }
 
+  summary.errors.push(...errors.map((e) => `${cfg.name} — ${e}`.slice(0, 240)));
   await db()
     .update(pluggyIntegrations)
     .set({
       last_sync_at: new Date(),
       consent_expires_at: consent ?? cfg.consent_expires_at,
-      last_error: summary.errors[0]?.slice(0, 300) ?? null,
+      last_error: errors[0]?.slice(0, 300) ?? null,
       updated_at: new Date(),
     })
     .where(eq(pluggyIntegrations.id, cfg.id));
-  return summary;
 }
 
 // ─── Conta corrente / poupança ──────────────────────────────────────────────
@@ -258,6 +268,7 @@ async function syncCardAccount(
           user_id: userId,
           category_id: categoryId,
           credit_card_id: card.id,
+          holder_id: card.holder_id,
           name: purchaseName(t).slice(0, 140),
           type: 'one_time',
           total_amount: money(t.amount),
@@ -352,7 +363,7 @@ function mapIndexer(rateType?: string | null): 'cdi' | 'selic' | 'ipca' | 'prefi
   return null;
 }
 
-async function syncInvestment(userId: string, p: PluggyInvestment, summary: SyncSummary) {
+async function syncInvestment(userId: string, holderId: string | null, p: PluggyInvestment, summary: SyncSummary) {
   const current = Math.max(0, Number(p.balance ?? p.amount ?? 0));
   const invested = Math.max(0, Number(p.amountOriginal ?? p.amount ?? p.balance ?? 0));
   const [existing] = await db()
@@ -383,6 +394,7 @@ async function syncInvestment(userId: string, p: PluggyInvestment, summary: Sync
       .insert(investments)
       .values({
         user_id: userId,
+        holder_id: holderId,
         name: p.name.slice(0, 140),
         type,
         institution_name: p.issuer?.slice(0, 80) ?? null,
