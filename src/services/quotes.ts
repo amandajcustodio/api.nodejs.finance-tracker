@@ -1,6 +1,6 @@
 /**
  * Cotações automáticas para investimentos com ticker e quantidade:
- *  - Cripto (type 'crypto'): Binance, par <TICKER>BRL (ex.: BTCBRL) — API pública, sem chave.
+ *  - Cripto (type 'crypto'): Binance, par <TICKER>BRL (ex.: BTCBRL) ou via USDT — API pública, sem chave.
  *  - Ações, ETFs e FIIs (types 'stocks' | 'reits'): brapi.dev (token opcional em BRAPI_TOKEN).
  * Valor atual = preço × quantidade. Falhas de um ticker não interrompem os demais.
  */
@@ -19,15 +19,39 @@ export interface QuoteSummary {
   changes: PortfolioChanges;
 }
 
-async function cryptoPriceBRL(ticker: string): Promise<number> {
-  const symbol = `${ticker.toUpperCase()}BRL`;
-  const res = await fetch(`https://api.binance.com/api/v3/ticker/price?symbol=${encodeURIComponent(symbol)}`, {
+/** Dados públicos de mercado da Binance (mesmos preços, sem bloqueio por região). */
+const BINANCE_MARKET = 'https://data-api.binance.vision';
+
+async function binanceTicker(symbol: string): Promise<number | null> {
+  const res = await fetch(`${BINANCE_MARKET}/api/v3/ticker/price?symbol=${encodeURIComponent(symbol)}`, {
     signal: AbortSignal.timeout(TIMEOUT_MS),
   });
-  if (!res.ok) throw new Error(`par ${symbol} não encontrado na Binance`);
+  if (!res.ok) return null;
   const price = Number(((await res.json()) as { price?: string }).price);
-  if (!Number.isFinite(price) || price <= 0) throw new Error(`cotação inválida para ${symbol}`);
-  return price;
+  return Number.isFinite(price) && price > 0 ? price : null;
+}
+
+/**
+ * Preço em reais: par <TICKER>BRL; se não existir, <TICKER>USDT × USDTBRL.
+ * `cache` evita repetir a mesma consulta numa sincronização.
+ */
+export async function cryptoPriceBRL(ticker: string, cache?: Map<string, Promise<number | null>>): Promise<number> {
+  const t = ticker.toUpperCase();
+  const get = (symbol: string) => {
+    if (!cache) return binanceTicker(symbol);
+    if (!cache.has(symbol)) cache.set(symbol, binanceTicker(symbol).catch(() => null));
+    return cache.get(symbol)!;
+  };
+  if (t === 'BRL') return 1;
+  const direct = await get(`${t}BRL`);
+  if (direct) return direct;
+  const usdtBrl = await get('USDTBRL');
+  if (usdtBrl) {
+    if (t === 'USDT') return usdtBrl;
+    const inUsdt = await get(`${t}USDT`);
+    if (inUsdt) return inUsdt * usdtBrl;
+  }
+  throw new Error(`sem cotação para ${t} na Binance`);
 }
 
 async function b3Price(ticker: string): Promise<number> {

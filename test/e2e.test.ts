@@ -345,7 +345,7 @@ describe('API', () => {
     const btcId = r.body.investments[0].id;
     globalThis.fetch = (async (input: string | URL) => {
       const url = String(input);
-      if (url.includes('api.binance.com') && url.includes('BTCBRL')) return new Response(JSON.stringify({ price: '400000.00' }), { status: 200 });
+      if (url.includes('binance') && url.includes('BTCBRL')) return new Response(JSON.stringify({ price: '400000.00' }), { status: 200 });
       return new Response('{}', { status: 404 });
     }) as typeof fetch;
     try {
@@ -575,6 +575,107 @@ describe('API', () => {
       assert.equal(boot2.credit_cards.find((c: { id: string }) => c.id === card.body.id).pluggy_account_id, null);
       assert.equal(boot2.banks.find((x: { id: string }) => x.id === bankId).pluggy_account_id, 'acc-bank');
       assert.equal((await a.get('/integrations/pluggy')).body.length, 1);
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+  });
+
+  it('Binance (simulada): exige chave somente leitura e transforma saldos em investimentos cripto', async () => {
+    const realFetch = globalThis.fetch;
+    const KEY_RW = 'RW'.repeat(16);
+    const KEY_OK = 'OK'.repeat(16);
+    const KEY_BAD = 'XX'.repeat(16);
+    let spot: { asset: string; free: string; locked: string }[] = [
+      { asset: 'BTC', free: '0.01', locked: '0' },
+      { asset: 'LDBTC', free: '0.005', locked: '0' }, // cota do Earn: não pode contar duas vezes
+      { asset: 'ETH', free: '0.4', locked: '0.1' },
+      { asset: 'BRL', free: '100', locked: '0' },
+      { asset: 'SHIB', free: '10', locked: '0' }, // poeira
+    ];
+    const seen: string[] = [];
+    globalThis.fetch = (async (input: string | URL, init?: RequestInit) => {
+      const url = String(input);
+      const key = (init?.headers as Record<string, string> | undefined)?.['X-MBX-APIKEY'];
+      const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
+      if (url.startsWith('https://api.binance.com')) {
+        seen.push(url);
+        assert.match(url, /timestamp=\d+.*&signature=[0-9a-f]{64}$/);
+        if (key === KEY_BAD) return json({ code: -2015, msg: 'Invalid API-key' }, 401);
+        if (url.includes('/apiRestrictions')) {
+          return json({ enableReading: true, enableWithdrawals: false, enableSpotAndMarginTrading: key === KEY_RW });
+        }
+        if (url.includes('/api/v3/account')) return json({ balances: spot });
+        if (url.includes('/simple-earn/flexible')) return json({ rows: [{ asset: 'BTC', totalAmount: '0.005' }], total: 1 });
+        if (url.includes('/simple-earn/locked')) return json({ rows: [], total: 0 });
+        if (url.includes('get-funding-asset')) return json([]);
+      }
+      if (url.includes('data-api.binance.vision')) {
+        const sym = new URL(url).searchParams.get('symbol');
+        const prices: Record<string, string> = { BTCBRL: '400000', USDTBRL: '5', ETHUSDT: '2000', SHIBBRL: '0.0001' };
+        return prices[sym!] ? json({ price: prices[sym!] }) : json({ code: -1121 }, 400);
+      }
+      return new Response('{}', { status: 404 });
+    }) as typeof fetch;
+
+    try {
+      const bad = await a.post('/integrations/binance', { name: 'Binance', api_key: KEY_BAD, api_secret: 's'.repeat(32) });
+      assert.equal(bad.status, 400);
+      assert.match(bad.body.message, /Chave de API inválida/);
+      const rw = await a.post('/integrations/binance', { name: 'Binance', api_key: KEY_RW, api_secret: 's'.repeat(32) });
+      assert.equal(rw.status, 400);
+      assert.match(rw.body.message, /somente leitura.*negociação/);
+
+      const holder = await a.post('/holders', { name: 'Titular Binance' });
+      const ok = await a.post('/integrations/binance', { name: 'Binance', holder_id: holder.body.id, api_key: KEY_OK, api_secret: 's'.repeat(32) });
+      assert.equal(ok.status, 201);
+      assert.equal(ok.body.api_key_last4, 'OKOK');
+      assert.equal(ok.body.api_key, undefined);
+      assert.equal(ok.body.api_secret, undefined);
+      assert.ok(!JSON.stringify((await a.get('/integrations/binance')).body).includes(KEY_OK));
+      assert.equal((await a.post('/integrations/binance', { name: 'Outra', api_key: KEY_OK, api_secret: 's'.repeat(32) })).status, 409);
+
+      const s1 = await a.post('/integrations/binance/sync');
+      assert.equal(s1.status, 200);
+      assert.equal(s1.body.created, 2, 'BTC e ETH; BRL e poeira ficam de fora');
+      assert.deepEqual(s1.body.errors, []);
+      const mine = async () =>
+        (await a.get('/bootstrap')).body.investments.filter((i: { institution_name: string }) => i.institution_name === 'Binance' ) as {
+          ticker: string; quantity: number; current_value: number; invested_amount: number; active: boolean; holder_id: string; auto_quote: boolean; type: string;
+        }[];
+      const findT = (list: Awaited<ReturnType<typeof mine>>, t: string) => list.find((i) => i.ticker === t && (i as { name?: string }).name?.includes('·'));
+      let list = await mine();
+      const btc = findT(list, 'BTC')!;
+      assert.equal(btc.quantity, 0.015);
+      assert.equal(btc.current_value, 6000);
+      assert.equal(btc.invested_amount, 6000);
+      assert.equal(btc.holder_id, holder.body.id);
+      assert.equal(btc.type, 'crypto');
+      assert.equal(btc.auto_quote, true);
+      const eth = findT(list, 'ETH')!;
+      assert.equal(eth.quantity, 0.5);
+      assert.equal(eth.current_value, 5000, 'ETH cotado via USDT');
+
+      // Comprou mais BTC e vendeu todo o ETH.
+      spot = [{ asset: 'BTC', free: '0.02', locked: '0' }, { asset: 'LDBTC', free: '0.005', locked: '0' }];
+      const s2 = await a.post('/integrations/binance/sync');
+      assert.equal(s2.body.created, 0);
+      assert.equal(s2.body.closed, 1);
+      list = await mine();
+      assert.equal(findT(list, 'BTC')!.quantity, 0.025);
+      assert.equal(findT(list, 'BTC')!.current_value, 10000);
+      assert.equal(findT(list, 'BTC')!.invested_amount, 10000, 'aporte da diferença ao preço do dia');
+      assert.equal(findT(list, 'ETH')!.active, false);
+      assert.equal(findT(list, 'ETH')!.current_value, 0);
+
+      const listed = (await a.get('/integrations/binance')).body;
+      assert.ok(listed[0].last_sync_at);
+      assert.equal(listed[0].last_error, null);
+      assert.ok(seen.every((u) => !u.includes(KEY_OK)), 'a chave não vai na URL');
+
+      // Remover a conta mantém os investimentos.
+      assert.equal((await a.del(`/integrations/binance/${ok.body.id}`)).status, 204);
+      assert.equal((await a.get('/integrations/binance')).body.length, 0);
+      assert.ok(findT(await mine(), 'BTC'));
     } finally {
       globalThis.fetch = realFetch;
     }

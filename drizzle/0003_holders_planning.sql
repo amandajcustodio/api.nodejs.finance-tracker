@@ -1,3 +1,18 @@
+CREATE TABLE "binance_integrations" (
+	"id" uuid PRIMARY KEY DEFAULT gen_random_uuid() NOT NULL,
+	"user_id" uuid NOT NULL,
+	"name" varchar(60) DEFAULT 'Binance' NOT NULL,
+	"holder_id" uuid,
+	"api_key_last4" varchar(4) NOT NULL,
+	"api_key_hash" varchar(64) NOT NULL,
+	"api_key_encrypted" text NOT NULL,
+	"api_secret_encrypted" text NOT NULL,
+	"last_sync_at" timestamp with time zone,
+	"last_error" varchar(300),
+	"created_at" timestamp with time zone DEFAULT now() NOT NULL,
+	"updated_at" timestamp with time zone DEFAULT now() NOT NULL
+);
+--> statement-breakpoint
 CREATE TABLE "events" (
 	"id" uuid PRIMARY KEY DEFAULT gen_random_uuid() NOT NULL,
 	"user_id" uuid NOT NULL,
@@ -34,8 +49,12 @@ ALTER TABLE "investment_goals" ADD COLUMN "expected_rate" numeric(6, 2);--> stat
 ALTER TABLE "investments" ADD COLUMN "holder_id" uuid;--> statement-breakpoint
 ALTER TABLE "pluggy_integrations" ADD COLUMN "name" varchar(60) DEFAULT 'Principal' NOT NULL;--> statement-breakpoint
 ALTER TABLE "pluggy_integrations" ADD COLUMN "holder_id" uuid;--> statement-breakpoint
+ALTER TABLE "binance_integrations" ADD CONSTRAINT "binance_integrations_user_id_users_id_fk" FOREIGN KEY ("user_id") REFERENCES "public"."users"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "binance_integrations" ADD CONSTRAINT "binance_integrations_holder_id_holders_id_fk" FOREIGN KEY ("holder_id") REFERENCES "public"."holders"("id") ON DELETE set null ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "events" ADD CONSTRAINT "events_user_id_users_id_fk" FOREIGN KEY ("user_id") REFERENCES "public"."users"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "holders" ADD CONSTRAINT "holders_user_id_users_id_fk" FOREIGN KEY ("user_id") REFERENCES "public"."users"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
+CREATE INDEX "binance_integrations_user_idx" ON "binance_integrations" USING btree ("user_id");--> statement-breakpoint
+CREATE UNIQUE INDEX "binance_integrations_key_uq" ON "binance_integrations" USING btree ("user_id","api_key_hash");--> statement-breakpoint
 CREATE INDEX "events_user_idx" ON "events" USING btree ("user_id");--> statement-breakpoint
 CREATE UNIQUE INDEX "holders_name_uq" ON "holders" USING btree ("user_id",lower("name"));--> statement-breakpoint
 ALTER TABLE "banks" ADD CONSTRAINT "banks_holder_id_holders_id_fk" FOREIGN KEY ("holder_id") REFERENCES "public"."holders"("id") ON DELETE set null ON UPDATE no action;--> statement-breakpoint

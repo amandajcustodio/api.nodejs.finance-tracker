@@ -3,18 +3,20 @@
  * integrações — por exemplo, uma para cada pessoa da família —, cada uma com
  * suas próprias credenciais, conexões (item ids) e pessoa titular.
  */
-import { and, asc, eq } from 'drizzle-orm';
+import { and, asc, eq, like } from 'drizzle-orm';
 import { Hono } from 'hono';
 import { z } from 'zod';
 import { db } from '../db/client.js';
-import { banks, creditCards, pluggyIntegrations } from '../db/schema.js';
+import { banks, binanceIntegrations, creditCards, investments, pluggyIntegrations } from '../db/schema.js';
 import { body, type AppEnv } from '../http/types.js';
 import { name, uuid } from '../http/validation.js';
-import { encrypt } from '../lib/crypto.js';
+import { encrypt, sha256 } from '../lib/crypto.js';
 import { badRequest, conflict, notFound } from '../lib/errors.js';
 import { money } from '../lib/finance.js';
-import { toBank, toCard, toPluggyIntegration } from '../lib/mappers.js';
+import { toBank, toBinanceIntegration, toCard, toPluggyIntegration } from '../lib/mappers.js';
 import { ownedBank, ownedCard, ownedHolder } from '../services/ownership.js';
+import { BinanceClient } from '../services/binance-client.js';
+import { syncBinance } from '../services/binance-sync.js';
 import { PluggyClient, type PluggyAccount } from '../services/pluggy-client.js';
 import { pluggyClientsFor, syncUser } from '../services/pluggy-sync.js';
 
@@ -28,6 +30,31 @@ const integrationFields = {
   client_secret: z.string().trim().min(8).max(200),
   item_ids: z.array(pluggyId).min(1).max(5),
 };
+
+const binanceKey = z.string().trim().min(16).max(128).regex(/^[A-Za-z0-9]+$/, 'formato inválido');
+const binanceFields = {
+  name: name(60),
+  holder_id: uuid.nullable(),
+  api_key: binanceKey,
+  api_secret: binanceKey,
+};
+
+async function ownedBinance(userId: string, id: string) {
+  const [row] = await db()
+    .select()
+    .from(binanceIntegrations)
+    .where(and(eq(binanceIntegrations.id, id), eq(binanceIntegrations.user_id, userId)));
+  if (!row) throw notFound('Integração Binance');
+  return row;
+}
+
+async function assertUniqueBinanceKey(userId: string, keyHash: string, ignoreId?: string) {
+  const rows = await db()
+    .select({ id: binanceIntegrations.id })
+    .from(binanceIntegrations)
+    .where(and(eq(binanceIntegrations.user_id, userId), eq(binanceIntegrations.api_key_hash, keyHash)));
+  if (rows.some((r) => r.id !== ignoreId)) throw conflict('Esta chave da Binance já está cadastrada.');
+}
 
 async function ownedIntegration(userId: string, id: string) {
   const [row] = await db()
@@ -252,4 +279,85 @@ export const integrationRoutes = new Hono<AppEnv>()
   })
   .post('/pluggy/sync', async (c) => {
     return c.json(await syncUser(c.get('userId')));
+  })
+
+  // ---------- Binance (chave somente leitura) ----------
+  .get('/binance', async (c) => {
+    const rows = await db()
+      .select()
+      .from(binanceIntegrations)
+      .where(eq(binanceIntegrations.user_id, c.get('userId')))
+      .orderBy(asc(binanceIntegrations.created_at));
+    return c.json(rows.map(toBinanceIntegration));
+  })
+  .post('/binance', async (c) => {
+    const userId = c.get('userId');
+    const input = await body(c, z.strictObject({ ...binanceFields, holder_id: binanceFields.holder_id.default(null) }));
+    const existing = await db()
+      .select({ id: binanceIntegrations.id })
+      .from(binanceIntegrations)
+      .where(eq(binanceIntegrations.user_id, userId));
+    if (existing.length >= MAX_INTEGRATIONS) throw badRequest(`Limite de ${MAX_INTEGRATIONS} contas Binance atingido.`);
+    if (input.holder_id) await ownedHolder(db(), userId, input.holder_id);
+    const keyHash = sha256(input.api_key);
+    await assertUniqueBinanceKey(userId, keyHash);
+    await new BinanceClient(input.api_key, input.api_secret).check(); // valida e exige somente leitura
+    const [row] = await db()
+      .insert(binanceIntegrations)
+      .values({
+        user_id: userId,
+        name: input.name,
+        holder_id: input.holder_id,
+        api_key_last4: input.api_key.slice(-4),
+        api_key_hash: keyHash,
+        api_key_encrypted: encrypt(input.api_key),
+        api_secret_encrypted: encrypt(input.api_secret),
+      })
+      .returning();
+    return c.json(toBinanceIntegration(row), 201);
+  })
+  .patch('/binance/:id', async (c) => {
+    const userId = c.get('userId');
+    const id = uuid.parse(c.req.param('id'));
+    const input = await body(c, z.strictObject(binanceFields).partial());
+    await ownedBinance(userId, id);
+    if (input.holder_id) await ownedHolder(db(), userId, input.holder_id);
+    // Chave e secret andam juntos.
+    if (!!input.api_key !== !!input.api_secret) throw badRequest('Informe a API Key e a Secret Key juntas.');
+    let keys: Partial<typeof binanceIntegrations.$inferInsert> = {};
+    if (input.api_key && input.api_secret) {
+      const keyHash = sha256(input.api_key);
+      await assertUniqueBinanceKey(userId, keyHash, id);
+      await new BinanceClient(input.api_key, input.api_secret).check();
+      keys = {
+        api_key_last4: input.api_key.slice(-4),
+        api_key_hash: keyHash,
+        api_key_encrypted: encrypt(input.api_key),
+        api_secret_encrypted: encrypt(input.api_secret),
+        last_error: null,
+      };
+    }
+    const [row] = await db()
+      .update(binanceIntegrations)
+      .set({ name: input.name, holder_id: input.holder_id, ...keys, updated_at: new Date() })
+      .where(eq(binanceIntegrations.id, id))
+      .returning();
+    return c.json(toBinanceIntegration(row));
+  })
+  /** Remove a conta; os investimentos importados ficam, mas deixam de ser sincronizados. */
+  .delete('/binance/:id', async (c) => {
+    const userId = c.get('userId');
+    const id = uuid.parse(c.req.param('id'));
+    await ownedBinance(userId, id);
+    await db().transaction(async (tx) => {
+      await tx
+        .update(investments)
+        .set({ external_id: null, updated_at: new Date() })
+        .where(and(eq(investments.user_id, userId), like(investments.external_id, `binance:${id}:%`)));
+      await tx.delete(binanceIntegrations).where(eq(binanceIntegrations.id, id));
+    });
+    return c.body(null, 204);
+  })
+  .post('/binance/sync', async (c) => {
+    return c.json(await syncBinance(c.get('userId')));
   });

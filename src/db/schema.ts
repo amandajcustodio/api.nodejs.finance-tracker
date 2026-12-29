@@ -515,6 +515,30 @@ export const pluggyIntegrations = pgTable(
   ],
 );
 
+/** Corretora Binance (chave de API somente leitura). Os saldos viram investimentos do tipo cripto. */
+export const binanceIntegrations = pgTable(
+  'binance_integrations',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    user_id: uuid('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    name: varchar('name', { length: 60 }).notNull().default('Binance'),
+    holder_id: holderId(),
+    api_key_last4: varchar('api_key_last4', { length: 4 }).notNull(),
+    api_key_hash: varchar('api_key_hash', { length: 64 }).notNull(),
+    api_key_encrypted: text('api_key_encrypted').notNull(),
+    api_secret_encrypted: text('api_secret_encrypted').notNull(),
+    last_sync_at: timestamp('last_sync_at', { withTimezone: true }),
+    last_error: varchar('last_error', { length: 300 }),
+    ...timestamps,
+  },
+  (t) => [
+    index('binance_integrations_user_idx').on(t.user_id),
+    uniqueIndex('binance_integrations_key_uq').on(t.user_id, t.api_key_hash),
+  ],
+);
+
 // ─── Notificações ───────────────────────────────────────────────────────────
 export const pushDevices = pgTable(
   'push_devices',

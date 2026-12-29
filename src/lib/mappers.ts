@@ -240,3 +240,13 @@ export const toPluggyIntegration = (p: Row<typeof s.pluggyIntegrations>) => ({
   last_sync_at: iso(p.last_sync_at),
   last_error: p.last_error,
 });
+
+/** Nunca expõe a chave nem o secret: só os 4 últimos caracteres da chave. */
+export const toBinanceIntegration = (b: Row<typeof s.binanceIntegrations>) => ({
+  id: b.id,
+  name: b.name,
+  holder_id: b.holder_id,
+  api_key_last4: b.api_key_last4,
+  last_sync_at: iso(b.last_sync_at),
+  last_error: b.last_error,
+});
