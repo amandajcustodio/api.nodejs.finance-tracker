@@ -638,9 +638,10 @@ describe('API', () => {
       assert.equal(g3.active, true);
       // Caixinha importada avulsa por uma versão antiga (sem edições) entra no grupo.
       const [anyInv] = await testDb.select().from(schema.investments).where(eq(schema.investments.id, g1.id));
+      const [goalRow] = await testDb.insert(schema.investmentGoals).values({ user_id: anyInv!.user_id, name: 'Reserva', target_amount: '1000' }).returning();
       const [loose] = await testDb
         .insert(schema.investments)
-        .values({ user_id: anyInv!.user_id, name: 'CDB - NU FINANCEIRA S.A. - SOCIEDADE DE CREDITO', type: 'fixed_income', invested_amount: '40', current_value: '41', start_date: '2026-06-01', notes: 'Importado automaticamente via Open Finance.', external_id: 'cx-9' })
+        .values({ user_id: anyInv!.user_id, name: 'CDB - NU FINANCEIRA S.A. - SOCIEDADE DE CREDITO', type: 'fixed_income', invested_amount: '40', current_value: '41', start_date: '2026-06-01', notes: 'Importado automaticamente via Open Finance.', external_id: 'cx-9', goal_id: goalRow!.id })
         .returning();
       await testDb.insert(schema.investmentMovements).values({ investment_id: loose!.id, type: 'contribution', date: '2026-06-01', amount: '40', cost_delta: '40', value_delta: '40' });
       caixinhas.push({ ...nu, id: 'cx-9', balance: 41, amountOriginal: 40, purchaseDate: '2026-06-01T03:00:00Z', status: 'ACTIVE' });
@@ -649,6 +650,7 @@ describe('API', () => {
       assert.equal(gs.length, 1, 'a avulsa some e o grupo a absorve');
       assert.equal(gs[0].invested_amount, 290);
       assert.equal(gs[0].current_value, 296);
+      assert.equal(gs[0].goal_id, goalRow!.id, 'a meta da avulsa vai para o grupo');
       const cxMoves = (await a.get('/bootstrap')).body.investment_movements?.filter((m: { investment_id: string }) => m.investment_id === g1.id);
       if (cxMoves) assert.deepEqual(cxMoves.map((m: { type: string }) => m.type).sort(), ['contribution', 'contribution', 'contribution', 'withdrawal']);
 
