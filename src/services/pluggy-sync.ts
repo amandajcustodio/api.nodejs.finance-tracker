@@ -33,6 +33,7 @@ import {
   expenses,
   incomeInstallments,
   incomes,
+  investmentMovements,
   investments,
   pluggyIntegrations,
 } from '../db/schema.js';
@@ -51,11 +52,25 @@ export interface SyncSummary {
   bank_entries: number;
   investments: number;
   errors: string[];
+  /** true quando o tempo da chamada acabou antes de importar tudo: chame de novo para continuar. */
+  partial: boolean;
 }
 
 const MATCH_WINDOW_DAYS = 5;
-/** Histórico buscado na primeira sincronização de cada conta/cartão. */
-const FIRST_SYNC_DAYS = 90;
+/**
+ * Histórico buscado em toda sincronização (o Open Finance guarda ~12 meses). O que já foi
+ * importado é pulado em memória, então uma sincronização interrompida continua de onde parou.
+ */
+const HISTORY_DAYS = 365;
+/** Tempo máximo de trabalho por chamada; o resto fica para a próxima (o app chama de novo). */
+const TIME_BUDGET_MS = 45_000;
+const deadlines = new WeakMap<SyncSummary, number>();
+/** Marca a sincronização como parcial quando o tempo acabou. */
+function outOfTime(summary: SyncSummary): boolean {
+  if (Date.now() < (deadlines.get(summary) ?? Infinity)) return false;
+  summary.partial = true;
+  return true;
+}
 const IMPORTED_CATEGORY = 'Importado'; // nome exibido ao usuário
 const addDays = (d: string, n: number) =>
   new Date(Date.parse(`${d}T12:00:00Z`) + n * 86_400_000).toISOString().slice(0, 10);
@@ -75,8 +90,19 @@ type Integration = Awaited<ReturnType<typeof pluggyClientsFor>>[number];
 
 /** Sincroniza todas as integrações do usuário; o erro de uma não interrompe as outras. */
 export async function syncUser(userId: string): Promise<SyncSummary> {
-  const summary: SyncSummary = { accounts: 0, imported: 0, reconciled: 0, card_expenses: 0, bank_entries: 0, investments: 0, errors: [] };
+  const summary: SyncSummary = {
+    accounts: 0,
+    imported: 0,
+    reconciled: 0,
+    card_expenses: 0,
+    bank_entries: 0,
+    investments: 0,
+    errors: [],
+    partial: false,
+  };
+  deadlines.set(summary, Date.now() + TIME_BUDGET_MS);
   for (const integration of await pluggyClientsFor(userId)) {
+    if (outOfTime(summary)) break;
     await syncIntegration(userId, integration, summary);
   }
   return summary;
@@ -159,26 +185,31 @@ async function syncBankAccount(
     .where(and(eq(banks.user_id, userId), eq(banks.pluggy_account_id, acc.id)));
   if (!bank) return; // conta ainda não vinculada pelo usuário
 
-  // Conta vinculada depois da primeira sincronização: busca o histórico inicial completo.
-  const [anyImported] = await db()
-    .select({ id: bankTransactions.id })
-    .from(bankTransactions)
-    .where(and(eq(bankTransactions.bank_id, bank.id), eq(bankTransactions.source, 'pluggy')))
-    .limit(1);
-  const since = anyImported ? from : addDays(to, -FIRST_SYNC_DAYS);
-
-  const txs = (await client.getTransactions(acc.id, since, to)).filter(
+  void from;
+  const txs = (await client.getTransactions(acc.id, addDays(to, -HISTORY_DAYS), to)).filter(
     (t) => t.status !== 'PENDING' && Math.abs(t.amount) >= 0.01,
+  );
+  const known = new Set(
+    (
+      await db()
+        .select({ external_id: bankTransactions.external_id })
+        .from(bankTransactions)
+        .where(and(eq(bankTransactions.bank_id, bank.id), isNotNull(bankTransactions.external_id)))
+    ).map((r) => r.external_id),
   );
   const categoryIds = {
     expense: await importedCategoryId(userId, 'expense'),
     income: await importedCategoryId(userId, 'income'),
   };
-  for (const t of txs) {
+  // Das mais antigas para as mais recentes, para o histórico ficar contínuo se o tempo acabar.
+  for (const t of [...txs].sort((a, b) => a.date.localeCompare(b.date))) {
+    if (known.has(t.id)) continue;
+    if (outOfTime(summary)) break;
     await db().transaction((tx) => importBankTransaction(tx, userId, bank, t, categoryIds, summary));
   }
-  // Transações importadas antes desta versão (ou fora da janela) que ainda não viraram lançamento.
-  const seen = new Set(txs.map((t) => t.id));
+  // Transações já salvas que ainda não viraram lançamento (sincronização interrompida ou
+  // importadas por uma versão antiga). As internas (fatura, aplicação, transferência) ficam de fora.
+  const byId = new Map(txs.map((t) => [t.id, t]));
   const orphans = await db()
     .select()
     .from(bankTransactions)
@@ -192,7 +223,8 @@ async function syncBankAccount(
       ),
     );
   for (const row of orphans) {
-    if (!row.external_id || seen.has(row.external_id) || isInternalTransfer({ description: row.description })) continue;
+    if (!row.external_id || isInternalTransfer(byId.get(row.external_id) ?? { description: row.description })) continue;
+    if (outOfTime(summary)) break;
     await db().transaction((tx) =>
       createImportedEntry(tx, userId, bank, row, categoryIds, summary),
     );
@@ -241,7 +273,7 @@ async function createImportedEntry(
     type: 'one_time' as const,
     total_amount: row.amount,
     installment_count: 1,
-    notes: 'Importado automaticamente via Open Finance.',
+    notes: IMPORT_NOTE,
     external_id: row.external_id,
   };
   if (row.type === 'expense') {
@@ -410,20 +442,26 @@ async function syncCardAccount(
     .where(and(eq(creditCards.user_id, userId), eq(creditCards.pluggy_account_id, acc.id)));
   if (!card) return;
 
-  // Cartão vinculado depois da primeira sincronização: busca o histórico inicial completo.
-  const [anyImported] = await db()
-    .select({ id: expenses.id })
-    .from(expenses)
-    .where(and(eq(expenses.credit_card_id, card.id), isNotNull(expenses.external_id)))
-    .limit(1);
-  const since = anyImported ? from : addDays(to, -FIRST_SYNC_DAYS);
-
+  void from;
   // Compras (valor positivo). Pagamentos de fatura/estornos (negativos) são ignorados aqui.
-  const purchases = (await client.getTransactions(acc.id, since, to)).filter((t) => t.amount >= 0.01);
+  const purchases = (await client.getTransactions(acc.id, addDays(to, -HISTORY_DAYS), to))
+    .filter((t) => t.amount >= 0.01)
+    .sort((a, b) => a.date.localeCompare(b.date));
   if (purchases.length) {
     const categoryId = await importedCategoryId(userId, 'expense');
+    const known = new Set(
+      (
+        await db()
+          .select({ external_id: expenses.external_id })
+          .from(expenses)
+          .where(and(eq(expenses.user_id, userId), isNotNull(expenses.external_id)))
+      ).map((r) => r.external_id),
+    );
     for (const t of purchases) {
       const plan = planCardPurchase(t, card.id, card.closing_day, card.due_day);
+      if (known.has(plan.externalId)) continue;
+      if (outOfTime(summary)) break;
+      known.add(plan.externalId);
       const inserted = await db().transaction(async (tx) => {
         const [e] = await tx
           .insert(expenses)
@@ -436,7 +474,7 @@ async function syncCardAccount(
             type: plan.installments.length > 1 ? 'installment' : 'one_time',
             total_amount: money(plan.total),
             installment_count: plan.installments.length,
-            notes: 'Importado automaticamente via Open Finance.',
+            notes: IMPORT_NOTE,
             external_id: plan.externalId,
           })
           .onConflictDoNothing()
@@ -610,6 +648,7 @@ function mapIndexer(rateType?: string | null): 'cdi' | 'selic' | 'ipca' | 'prefi
 type InvestmentOwner = { bankId: string | null; holderId: string | null; institution: string | null };
 
 const GROUP_PREFIX = 'grp:';
+const IMPORT_NOTE = 'Importado automaticamente via Open Finance.';
 const groupKey = (p: PluggyInvestment) =>
   [p.type, p.subtype ?? '', p.issuerCNPJ ?? p.issuer ?? p.name, p.rateType ?? '', p.rate ?? ''].join('|').toUpperCase();
 const isActive = (p: PluggyInvestment) => p.status !== 'TOTAL_WITHDRAWAL' && Number(p.balance ?? p.amount ?? 0) > 0;
@@ -640,24 +679,33 @@ export function groupedInvestmentName(p: PluggyInvestment): string {
 /**
  * Algumas instituições (ex.: caixinhas do Nubank) mandam cada depósito como uma aplicação
  * separada, todas com o mesmo nome. Aplicações iguais (tipo, emissor, indexador e taxa) viram
- * um único investimento com a soma dos saldos. Aplicações já importadas uma a uma continuam
- * como estão; um grupo já existente continua agrupado mesmo que sobre só uma aplicação.
+ * um único investimento com a soma dos saldos. Aplicações já importadas uma a uma entram no
+ * grupo se ninguém mexeu nelas (só o aporte da importação, sem meta e sem notas editadas); as
+ * demais continuam como estão. Um grupo já existente continua agrupado mesmo que sobre só uma.
  */
 export async function groupInvestments(
   userId: string,
   itemId: string,
   list: PluggyInvestment[],
 ): Promise<PluggyInvestment[]> {
-  const imported = list.length
-    ? new Set(
-        (
-          await db()
-            .select({ external_id: investments.external_id })
-            .from(investments)
-            .where(and(eq(investments.user_id, userId), inArray(investments.external_id, list.map((p) => p.id))))
-        ).map((r) => r.external_id),
-      )
-    : new Set<string | null>();
+  const importedRows = list.length
+    ? await db()
+        .select({
+          id: investments.id,
+          external_id: investments.external_id,
+          notes: investments.notes,
+          goal_id: investments.goal_id,
+          moves: sql<number>`(select count(*) from ${investmentMovements} m where m.investment_id = ${investments.id})::int`,
+        })
+        .from(investments)
+        .where(and(eq(investments.user_id, userId), inArray(investments.external_id, list.map((p) => p.id))))
+    : [];
+  const untouched = new Map(
+    importedRows
+      .filter((r) => r.notes === IMPORT_NOTE && !r.goal_id && Number(r.moves) <= 1)
+      .map((r) => [r.external_id, r.id]),
+  );
+  const imported = new Set(importedRows.filter((r) => !untouched.has(r.external_id)).map((r) => r.external_id));
 
   const buckets = new Map<string, PluggyInvestment[]>();
   for (const p of list) {
@@ -678,11 +726,13 @@ export async function groupInvestments(
     : new Set<string | null>();
 
   const out = list.filter((p) => imported.has(p.id));
+  const merged: string[] = [];
   for (const [id, members] of buckets) {
     if (members.length === 1 && !existingGroups.has(id)) {
       out.push(members[0]!);
       continue;
     }
+    for (const m of members) if (untouched.has(m.id)) merged.push(untouched.get(m.id)!);
     const active = members.filter(isActive);
     const sum = (f: (p: PluggyInvestment) => number) => Math.round(active.reduce((s, p) => s + f(p), 0) * 100) / 100;
     const first = members[0]!;
@@ -702,6 +752,8 @@ export async function groupInvestments(
       status: active.length ? 'ACTIVE' : 'TOTAL_WITHDRAWAL',
     });
   }
+  // As aplicações avulsas que entraram num grupo saem da carteira (o grupo as substitui).
+  if (merged.length) await db().delete(investments).where(inArray(investments.id, merged));
   return out;
 }
 
@@ -801,7 +853,7 @@ async function syncInvestment(userId: string, owner: InvestmentOwner, p: PluggyI
         rate: p.rate !== null && p.rate !== undefined && Number.isFinite(p.rate) ? Number(p.rate).toFixed(4) : null,
         tax_exempt: taxExempt,
         ticker: p.code && /^[A-Za-z0-9.\-]{1,20}$/.test(p.code) ? p.code.toUpperCase() : null,
-        notes: 'Importado automaticamente via Open Finance.',
+        notes: IMPORT_NOTE,
         external_id: p.id,
       })
       .onConflictDoNothing()

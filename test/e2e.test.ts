@@ -4,6 +4,7 @@
  */
 import { PGlite } from '@electric-sql/pglite';
 import { drizzle } from 'drizzle-orm/pglite';
+import { eq } from 'drizzle-orm';
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
 import { readdirSync, readFileSync } from 'node:fs';
@@ -635,8 +636,21 @@ describe('API', () => {
       assert.equal(g3.invested_amount, 250);
       assert.equal(g3.current_value, 255);
       assert.equal(g3.active, true);
+      // Caixinha importada avulsa por uma versão antiga (sem edições) entra no grupo.
+      const [anyInv] = await testDb.select().from(schema.investments).where(eq(schema.investments.id, g1.id));
+      const [loose] = await testDb
+        .insert(schema.investments)
+        .values({ user_id: anyInv!.user_id, name: 'CDB - NU FINANCEIRA S.A. - SOCIEDADE DE CREDITO', type: 'fixed_income', invested_amount: '40', current_value: '41', start_date: '2026-06-01', notes: 'Importado automaticamente via Open Finance.', external_id: 'cx-9' })
+        .returning();
+      await testDb.insert(schema.investmentMovements).values({ investment_id: loose!.id, type: 'contribution', date: '2026-06-01', amount: '40', cost_delta: '40', value_delta: '40' });
+      caixinhas.push({ ...nu, id: 'cx-9', balance: 41, amountOriginal: 40, purchaseDate: '2026-06-01T03:00:00Z', status: 'ACTIVE' });
+      await a.post('/integrations/pluggy/sync');
+      const gs = await cxGroup();
+      assert.equal(gs.length, 1, 'a avulsa some e o grupo a absorve');
+      assert.equal(gs[0].invested_amount, 290);
+      assert.equal(gs[0].current_value, 296);
       const cxMoves = (await a.get('/bootstrap')).body.investment_movements?.filter((m: { investment_id: string }) => m.investment_id === g1.id);
-      if (cxMoves) assert.deepEqual(cxMoves.map((m: { type: string }) => m.type).sort(), ['contribution', 'contribution', 'withdrawal']);
+      if (cxMoves) assert.deepEqual(cxMoves.map((m: { type: string }) => m.type).sort(), ['contribution', 'contribution', 'contribution', 'withdrawal']);
 
       // Uma integração com erro não impede a outra.
       failSecond = true;
