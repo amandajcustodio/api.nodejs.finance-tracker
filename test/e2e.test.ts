@@ -695,6 +695,20 @@ describe('API', () => {
       assert.ok(parcelInst.some((p: { status: string }) => p.status === 'pending'));
       assert.equal(boot.expenses.filter((e: { name: string }) => e.name.startsWith('LOJA X')).length, 1);
 
+      // Mudar a pessoa do cartão leva junto as compras que seguiam a pessoa antiga.
+      assert.equal((await a.patch(`/credit-cards/${card.body.id}`, { holder_id: null })).status, 200);
+      let bootH = (await a.get('/bootstrap')).body;
+      assert.equal(bootH.expenses.find((e: { name: string }) => e.name === 'Mercado').holder_id, null);
+      assert.equal((await a.patch(`/credit-cards/${card.body.id}`, { holder_id: husbandId })).status, 200);
+      bootH = (await a.get('/bootstrap')).body;
+      assert.equal(bootH.expenses.find((e: { name: string }) => e.name === 'Mercado').holder_id, husbandId);
+      assert.ok(bootH.expenses.filter((e: { credit_card_id: string }) => e.credit_card_id === card.body.id).every((e: { holder_id: string }) => e.holder_id === husbandId));
+      // Idem para o banco e seus investimentos.
+      const lciBefore = bootH.investments.find((i: { name: string }) => i.name === 'LCI Banco Y');
+      assert.equal((await a.patch(`/banks/${bankId}`, { holder_id: husbandId })).status, 200);
+      const lciAfter = (await a.get('/bootstrap')).body.investments.find((i: { name: string }) => i.name === 'LCI Banco Y');
+      assert.equal(lciAfter.holder_id, husbandId, `antes: ${lciBefore.holder_id}`);
+
       // Remover uma integração desvincula só as contas dela.
       assert.equal((await a.del(`/integrations/pluggy/${second.body.id}`)).status, 204);
       const boot2 = (await a.get('/bootstrap')).body;
