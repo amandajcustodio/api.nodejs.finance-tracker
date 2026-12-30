@@ -607,10 +607,37 @@ describe('API', () => {
         id: 'tx-c3', accountId: 'acc-card', description: 'LOJA X PARC 03/10', date: daysAfterFirstDue(4), amount: 100, type: 'DEBIT', status: 'POSTED',
         creditCardMetadata: { installmentNumber: 3, totalInstallments: 10, purchaseDate },
       });
+      // O banco arredonda os centavos de forma diferente entre as parcelas: continua sendo a mesma compra.
+      cardTx.push({
+        id: 'tx-c4', accountId: 'acc-card', description: 'LOJA X PARC 04/10', date: daysAfterFirstDue(5), amount: 99.99, type: 'DEBIT', status: 'POSTED',
+        creditCardMetadata: { installmentNumber: 4, totalInstallments: 10, purchaseDate },
+      });
+      // Estorno no cartão cancela a compra de mesmo valor.
+      cardTx.push({ id: 'tx-c5', accountId: 'acc-card', description: 'Estorno de compra', date: daysAfterFirstDue(4), amount: -120, type: 'CREDIT', status: 'POSTED', category: 'Shopping' });
+      // Cópia criada por uma versão antiga (chave com o valor): a sincronização remove.
+      {
+        const [orig] = await testDb.select().from(schema.expenses).where(eq(schema.expenses.name, 'LOJA X (10x)'));
+        const origInst = await testDb.select().from(schema.expenseInstallments).where(eq(schema.expenseInstallments.expense_id, orig!.id));
+        const { id: _id, created_at: _c, updated_at: _u, ...rest } = orig!;
+        void _id; void _c; void _u;
+        const [copy] = await testDb.insert(schema.expenses).values({ ...rest, external_id: 'parc:legacy-copy' }).returning();
+        await testDb.insert(schema.expenseInstallments).values(
+          origInst.map(({ id: _i, created_at: _ci, updated_at: _ui, expense_id: _e, ...i }) => { void _i; void _ci; void _ui; void _e; return { ...i, expense_id: copy!.id }; }),
+        );
+      }
       const s2 = await a.post('/integrations/pluggy/sync');
       assert.equal(s2.body.imported, 0, 'não duplica');
       assert.equal(s2.body.bank_entries, 0, 'não duplica lançamentos');
       assert.equal(s2.body.card_expenses, 0, 'não duplica compras');
+      assert.equal(s2.body.card_duplicates_removed, 1, 'remove a cópia antiga da compra parcelada');
+      assert.equal(s2.body.card_refunds, 1, 'estorno cancela a compra');
+      {
+        const [m] = await testDb.select().from(schema.expenses).where(eq(schema.expenses.name, 'Mercado'));
+        const inst = await testDb.select().from(schema.expenseInstallments).where(eq(schema.expenseInstallments.expense_id, m!.id));
+        assert.ok(inst.every((i) => i.status === 'canceled'));
+      }
+      assert.equal((await a.post('/integrations/pluggy/sync')).body.card_refunds, 0, 'o mesmo estorno não cancela outra compra');
+      assert.equal((await testDb.select().from(schema.expenses).where(eq(schema.expenses.name, 'LOJA X (10x)'))).length, 1);
       assert.equal(s1.body.investments, 2, 'importa a aplicação do banco e o grupo de caixinhas');
       assert.equal(s2.body.investments, 0, 'não duplica aplicação');
 
