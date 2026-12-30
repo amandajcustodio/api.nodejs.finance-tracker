@@ -59,10 +59,13 @@ export interface PluggyInvestment {
   amountOriginal?: number | null; // valor aplicado
   quantity?: number | null;
   date?: string | null;
+  /** Data da aplicação (quando a instituição informa). */
+  purchaseDate?: string | null;
   dueDate?: string | null;
   rate?: number | null;
   rateType?: string | null; // ex.: CDI, IPCA, SELIC, PRE_FIXADO
   issuer?: string | null;
+  issuerCNPJ?: string | null;
   status?: 'ACTIVE' | 'PENDING' | 'TOTAL_WITHDRAWAL' | string | null;
 }
 

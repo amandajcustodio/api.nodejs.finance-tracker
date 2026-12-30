@@ -1,9 +1,9 @@
 /** Cadastros básicos: bancos, categorias e cartões de crédito. */
-import { and, asc, eq, sql } from 'drizzle-orm';
+import { and, asc, eq, isNull, sql } from 'drizzle-orm';
 import { Hono } from 'hono';
 import { z } from 'zod';
 import { db } from '../db/client.js';
-import { banks, categories, creditCards } from '../db/schema.js';
+import { banks, categories, creditCards, expenses, investments } from '../db/schema.js';
 import { body, type AppEnv } from '../http/types.js';
 import { amount, day, name, signedAmount, uuid } from '../http/validation.js';
 import { conflict, notFound } from '../lib/errors.js';
@@ -49,15 +49,37 @@ export const bankRoutes = new Hono<AppEnv>()
         holder_id: uuid.nullable().optional(),
       }),
     );
-    await ownedBank(db(), c.get('userId'), id);
-    if (input.holder_id) await ownedHolder(db(), c.get('userId'), input.holder_id);
-    const [row] = await db()
-      .update(banks)
-      .set({ name: input.name, active: input.active, holder_id: input.holder_id, updated_at: new Date() })
-      .where(and(eq(banks.id, id), eq(banks.user_id, c.get('userId'))))
-      .returning();
+    const userId = c.get('userId');
+    await ownedBank(db(), userId, id);
+    if (input.holder_id) await ownedHolder(db(), userId, input.holder_id);
+    const row = await db().transaction(async (tx) => {
+      const [old] = await tx.select({ holder_id: banks.holder_id }).from(banks).where(eq(banks.id, id));
+      const [updated] = await tx
+        .update(banks)
+        .set({ name: input.name, active: input.active, holder_id: input.holder_id, updated_at: new Date() })
+        .where(and(eq(banks.id, id), eq(banks.user_id, userId)))
+        .returning();
+      if (input.holder_id !== undefined && input.holder_id !== old!.holder_id) {
+        await tx
+          .update(investments)
+          .set({ holder_id: input.holder_id, updated_at: new Date() })
+          .where(
+            and(eq(investments.user_id, userId), eq(investments.bank_id, id), holderCondition(investments.holder_id, old!.holder_id)),
+          );
+      }
+      return updated;
+    });
     return c.json(toBank(row));
   });
+
+/**
+ * Quando a pessoa de um cartão/banco muda, os registros dele que seguiam a pessoa antiga
+ * (ex.: compras importadas com o cartão ainda sem pessoa) passam para a nova. Os que já
+ * tinham outra pessoa escolhida à mão ficam como estão.
+ */
+function holderCondition(column: typeof expenses.holder_id | typeof investments.holder_id, oldHolder: string | null) {
+  return oldHolder ? eq(column, oldHolder) : isNull(column);
+}
 
 // ─── Categories ─────────────────────────────────────────────────────────────
 type CategoryType = 'expense' | 'income';
@@ -167,6 +189,19 @@ export const creditCardRoutes = new Hono<AppEnv>()
     const input = await body(c, z.strictObject({ ...cardFields, active: z.boolean() }).partial());
     if (input.bank_id) await ownedBank(db(), userId, input.bank_id);
     if (input.holder_id) await ownedHolder(db(), userId, input.holder_id);
+    const [old] = await db()
+      .select({ holder_id: creditCards.holder_id })
+      .from(creditCards)
+      .where(and(eq(creditCards.id, id), eq(creditCards.user_id, userId)));
+    if (!old) throw notFound('Cartão');
+    if (input.holder_id !== undefined && input.holder_id !== old.holder_id) {
+      await db()
+        .update(expenses)
+        .set({ holder_id: input.holder_id, updated_at: new Date() })
+        .where(
+          and(eq(expenses.user_id, userId), eq(expenses.credit_card_id, id), holderCondition(expenses.holder_id, old.holder_id)),
+        );
+    }
     const [row] = await db()
       .update(creditCards)
       .set({

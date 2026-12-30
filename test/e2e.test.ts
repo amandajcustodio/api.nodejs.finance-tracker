@@ -4,6 +4,7 @@
  */
 import { PGlite } from '@electric-sql/pglite';
 import { drizzle } from 'drizzle-orm/pglite';
+import { eq } from 'drizzle-orm';
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
 import { readdirSync, readFileSync } from 'node:fs';
@@ -533,6 +534,13 @@ describe('API', () => {
         creditCardMetadata: { installmentNumber: 2, totalInstallments: 10, purchaseDate },
       },
     ];
+    // Caixinhas do Nubank: cada depósito vem como um CDB separado, com o mesmo nome.
+    const nu = { type: 'FIXED_INCOME', subtype: 'CDB', name: 'CDB - NU FINANCEIRA S.A. - SOCIEDADE DE CREDITO', issuer: 'NU FINANCEIRA S.A. - SOCIEDADE DE CREDITO', issuerCNPJ: '30.680.829/0001-43', rate: 100, rateType: 'CDI', date: '2026-12-29T18:00:00Z' };
+    const caixinhas: Record<string, unknown>[] = [
+      { ...nu, id: 'cx-1', balance: 110, amountOriginal: 100, purchaseDate: '2026-03-01T03:00:00Z', status: 'ACTIVE' },
+      { ...nu, id: 'cx-2', balance: 205, amountOriginal: 200, purchaseDate: '2026-05-01T03:00:00Z', status: 'ACTIVE' },
+      { ...nu, id: 'cx-0', balance: 0, amountOriginal: 0, status: 'TOTAL_WITHDRAWAL' },
+    ];
     let failSecond = false;
     globalThis.fetch = (async (input: string | URL) => {
       const url = String(input);
@@ -552,7 +560,7 @@ describe('API', () => {
       }
       if (url.includes('/v2/transactions')) return json({ results: second ? cardTx : tx, next: null });
       if (url.includes('/investments')) {
-        if (second) return json({ results: [] });
+        if (second) return json({ results: caixinhas });
         return json({ results: [{ id: 'pinv-1', type: 'FIXED_INCOME', subtype: 'LCI', name: 'LCI Banco Y', balance: 2100, amountOriginal: 2000, date: '2026-01-05T00:00:00Z', dueDate: '2028-01-05T00:00:00Z', rate: 95, rateType: 'CDI', issuer: 'Banco Y', status: 'ACTIVE' }] });
       }
       return new Response('{}', { status: 404 });
@@ -603,8 +611,46 @@ describe('API', () => {
       assert.equal(s2.body.imported, 0, 'não duplica');
       assert.equal(s2.body.bank_entries, 0, 'não duplica lançamentos');
       assert.equal(s2.body.card_expenses, 0, 'não duplica compras');
-      assert.equal(s1.body.investments, 1, 'importa a aplicação do banco');
+      assert.equal(s1.body.investments, 2, 'importa a aplicação do banco e o grupo de caixinhas');
       assert.equal(s2.body.investments, 0, 'não duplica aplicação');
+
+      const cxGroup = async () =>
+        (await a.get('/bootstrap')).body.investments.filter((i: { name: string }) => i.name.startsWith('CDB Nu'));
+      const [g1] = await cxGroup();
+      assert.equal((await cxGroup()).length, 1, 'depósitos iguais viram um só investimento');
+      assert.equal(g1.name, 'CDB Nu Financeira 100% CDI');
+      assert.equal(g1.invested_amount, 300);
+      assert.equal(g1.current_value, 315);
+      assert.equal(g1.start_date, '2026-03-01', 'data da primeira aplicação');
+      // Novo depósito → aporte (não rendimento).
+      caixinhas.push({ ...nu, id: 'cx-3', balance: 50, amountOriginal: 50, purchaseDate: '2026-12-20T03:00:00Z', status: 'ACTIVE' });
+      const sDep = await a.post('/integrations/pluggy/sync');
+      assert.equal(sDep.body.investments, 1);
+      const [g2] = await cxGroup();
+      assert.equal(g2.invested_amount, 350);
+      assert.equal(g2.current_value, 365);
+      // Uma caixinha resgatada → resgate proporcional.
+      Object.assign(caixinhas[0]!, { balance: 0, amount: 0, amountOriginal: 0, status: 'TOTAL_WITHDRAWAL' });
+      await a.post('/integrations/pluggy/sync');
+      const [g3] = await cxGroup();
+      assert.equal(g3.invested_amount, 250);
+      assert.equal(g3.current_value, 255);
+      assert.equal(g3.active, true);
+      // Caixinha importada avulsa por uma versão antiga (sem edições) entra no grupo.
+      const [anyInv] = await testDb.select().from(schema.investments).where(eq(schema.investments.id, g1.id));
+      const [loose] = await testDb
+        .insert(schema.investments)
+        .values({ user_id: anyInv!.user_id, name: 'CDB - NU FINANCEIRA S.A. - SOCIEDADE DE CREDITO', type: 'fixed_income', invested_amount: '40', current_value: '41', start_date: '2026-06-01', notes: 'Importado automaticamente via Open Finance.', external_id: 'cx-9' })
+        .returning();
+      await testDb.insert(schema.investmentMovements).values({ investment_id: loose!.id, type: 'contribution', date: '2026-06-01', amount: '40', cost_delta: '40', value_delta: '40' });
+      caixinhas.push({ ...nu, id: 'cx-9', balance: 41, amountOriginal: 40, purchaseDate: '2026-06-01T03:00:00Z', status: 'ACTIVE' });
+      await a.post('/integrations/pluggy/sync');
+      const gs = await cxGroup();
+      assert.equal(gs.length, 1, 'a avulsa some e o grupo a absorve');
+      assert.equal(gs[0].invested_amount, 290);
+      assert.equal(gs[0].current_value, 296);
+      const cxMoves = (await a.get('/bootstrap')).body.investment_movements?.filter((m: { investment_id: string }) => m.investment_id === g1.id);
+      if (cxMoves) assert.deepEqual(cxMoves.map((m: { type: string }) => m.type).sort(), ['contribution', 'contribution', 'contribution', 'withdrawal']);
 
       // Uma integração com erro não impede a outra.
       failSecond = true;
@@ -633,7 +679,7 @@ describe('API', () => {
       assert.equal(boot.bank_transactions.filter((t: { source: string }) => t.source === 'pluggy').length, 5);
       const market = boot.expenses.find((e: { name: string }) => e.name === 'Mercado');
       assert.equal(market.holder_id, husbandId, 'compra importada herda a pessoa do cartão');
-      const lci = boot.investments.find((i: { imported: boolean }) => i.imported);
+      const lci = boot.investments.find((i: { name: string }) => i.name === 'LCI Banco Y');
       assert.equal(lci.type, 'fixed_income');
       assert.equal(lci.tax_exempt, true);
       assert.equal(lci.indexer, 'cdi');
@@ -648,6 +694,20 @@ describe('API', () => {
       assert.equal(parcelInst.length, 10, 'parcelas atuais e futuras lançadas');
       assert.ok(parcelInst.some((p: { status: string }) => p.status === 'pending'));
       assert.equal(boot.expenses.filter((e: { name: string }) => e.name.startsWith('LOJA X')).length, 1);
+
+      // Mudar a pessoa do cartão leva junto as compras que seguiam a pessoa antiga.
+      assert.equal((await a.patch(`/credit-cards/${card.body.id}`, { holder_id: null })).status, 200);
+      let bootH = (await a.get('/bootstrap')).body;
+      assert.equal(bootH.expenses.find((e: { name: string }) => e.name === 'Mercado').holder_id, null);
+      assert.equal((await a.patch(`/credit-cards/${card.body.id}`, { holder_id: husbandId })).status, 200);
+      bootH = (await a.get('/bootstrap')).body;
+      assert.equal(bootH.expenses.find((e: { name: string }) => e.name === 'Mercado').holder_id, husbandId);
+      assert.ok(bootH.expenses.filter((e: { credit_card_id: string }) => e.credit_card_id === card.body.id).every((e: { holder_id: string }) => e.holder_id === husbandId));
+      // Idem para o banco e seus investimentos.
+      const lciBefore = bootH.investments.find((i: { name: string }) => i.name === 'LCI Banco Y');
+      assert.equal((await a.patch(`/banks/${bankId}`, { holder_id: husbandId })).status, 200);
+      const lciAfter = (await a.get('/bootstrap')).body.investments.find((i: { name: string }) => i.name === 'LCI Banco Y');
+      assert.equal(lciAfter.holder_id, husbandId, `antes: ${lciBefore.holder_id}`);
 
       // Remover uma integração desvincula só as contas dela.
       assert.equal((await a.del(`/integrations/pluggy/${second.body.id}`)).status, 204);
