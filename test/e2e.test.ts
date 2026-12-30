@@ -638,9 +638,10 @@ describe('API', () => {
       assert.equal(g3.active, true);
       // Caixinha importada avulsa por uma versão antiga (sem edições) entra no grupo.
       const [anyInv] = await testDb.select().from(schema.investments).where(eq(schema.investments.id, g1.id));
+      const [goalRow] = await testDb.insert(schema.investmentGoals).values({ user_id: anyInv!.user_id, name: 'Reserva', target_amount: '1000' }).returning();
       const [loose] = await testDb
         .insert(schema.investments)
-        .values({ user_id: anyInv!.user_id, name: 'CDB - NU FINANCEIRA S.A. - SOCIEDADE DE CREDITO', type: 'fixed_income', invested_amount: '40', current_value: '41', start_date: '2026-06-01', notes: 'Importado automaticamente via Open Finance.', external_id: 'cx-9' })
+        .values({ user_id: anyInv!.user_id, name: 'CDB - NU FINANCEIRA S.A. - SOCIEDADE DE CREDITO', type: 'fixed_income', invested_amount: '40', current_value: '41', start_date: '2026-06-01', notes: 'Importado automaticamente via Open Finance.', external_id: 'cx-9', goal_id: goalRow!.id })
         .returning();
       await testDb.insert(schema.investmentMovements).values({ investment_id: loose!.id, type: 'contribution', date: '2026-06-01', amount: '40', cost_delta: '40', value_delta: '40' });
       caixinhas.push({ ...nu, id: 'cx-9', balance: 41, amountOriginal: 40, purchaseDate: '2026-06-01T03:00:00Z', status: 'ACTIVE' });
@@ -649,6 +650,7 @@ describe('API', () => {
       assert.equal(gs.length, 1, 'a avulsa some e o grupo a absorve');
       assert.equal(gs[0].invested_amount, 290);
       assert.equal(gs[0].current_value, 296);
+      assert.equal(gs[0].goal_id, goalRow!.id, 'a meta da avulsa vai para o grupo');
       const cxMoves = (await a.get('/bootstrap')).body.investment_movements?.filter((m: { investment_id: string }) => m.investment_id === g1.id);
       if (cxMoves) assert.deepEqual(cxMoves.map((m: { type: string }) => m.type).sort(), ['contribution', 'contribution', 'contribution', 'withdrawal']);
 
@@ -694,6 +696,25 @@ describe('API', () => {
       assert.equal(parcelInst.length, 10, 'parcelas atuais e futuras lançadas');
       assert.ok(parcelInst.some((p: { status: string }) => p.status === 'pending'));
       assert.equal(boot.expenses.filter((e: { name: string }) => e.name.startsWith('LOJA X')).length, 1);
+
+      // Salário: marcado uma vez como "Salário", os iguais seguem — os já importados e os próximos.
+      tx.push(
+        { id: 'tx-s1', accountId: 'acc-bank', description: 'CREDITO DE SALARIO   CNPJ 0457 0001', date: daysAfterFirstDue(5), amount: 1428.87, type: 'CREDIT', status: 'POSTED', category: 'Salary' },
+        { id: 'tx-s2', accountId: 'acc-bank', description: 'CREDITO DE SALARIO   CNPJ 0457 0002', date: daysAfterFirstDue(5), amount: 874.93, type: 'CREDIT', status: 'POSTED', category: 'Salary' },
+      );
+      await a.post('/integrations/pluggy/sync');
+      const salaries = () => a.get('/bootstrap').then((r) => r.body.incomes.filter((i: { name: string }) => i.name.startsWith('CREDITO DE SALARIO')));
+      const [sal1, sal2] = await salaries();
+      assert.ok(sal1 && sal2);
+      assert.equal(sal1.category_id, sal2.category_id, 'os dois entram em Importado');
+      const edit = await a.patch(`/incomes/${sal1.id}`, { category_id: incomeCategory });
+      assert.equal(edit.status, 200);
+      assert.ok((await salaries()).every((i: { category_id: string }) => i.category_id === incomeCategory), 'o outro salário segue');
+      tx.push({ id: 'tx-s3', accountId: 'acc-bank', description: 'CREDITO DE SALARIO   CNPJ 0457 0003', date: daysAfterFirstDue(6), amount: 1995.38, type: 'CREDIT', status: 'POSTED', category: 'Salary' });
+      await a.post('/integrations/pluggy/sync');
+      const all = await salaries();
+      assert.equal(all.length, 3);
+      assert.ok(all.every((i: { category_id: string }) => i.category_id === incomeCategory), 'o próximo salário já entra como Salário');
 
       // Mudar a pessoa do cartão leva junto as compras que seguiam a pessoa antiga.
       assert.equal((await a.patch(`/credit-cards/${card.body.id}`, { holder_id: null })).status, 200);

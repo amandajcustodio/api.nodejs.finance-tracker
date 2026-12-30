@@ -42,6 +42,7 @@ import { addMonths, money, todayBR } from '../lib/finance.js';
 import { payExpenseInstallment, receiveIncomeInstallment } from './settlement.js';
 import { PluggyClient, type PluggyAccount, type PluggyInvestment, type PluggyTransaction } from './pluggy-client.js';
 import { addMovement, setCurrentValue } from './portfolio.js';
+import { applyAllLearned, descriptionKey, learnedCategories } from './category-rules.js';
 
 export interface SyncSummary {
   accounts: number;
@@ -101,9 +102,16 @@ export async function syncUser(userId: string): Promise<SyncSummary> {
     partial: false,
   };
   deadlines.set(summary, Date.now() + TIME_BUDGET_MS);
-  for (const integration of await pluggyClientsFor(userId)) {
+  const integrations = await pluggyClientsFor(userId);
+  for (const integration of integrations) {
     if (outOfTime(summary)) break;
     await syncIntegration(userId, integration, summary);
+  }
+  // Categorias já escolhidas pelo usuário valem também para o que entrou antes delas.
+  if (integrations.length) {
+    for (const kind of ['expense', 'income'] as const) {
+      await applyAllLearned(db(), userId, kind, await importedCategoryId(userId, kind));
+    }
   }
   return summary;
 }
@@ -197,9 +205,15 @@ async function syncBankAccount(
         .where(and(eq(bankTransactions.bank_id, bank.id), isNotNull(bankTransactions.external_id)))
     ).map((r) => r.external_id),
   );
-  const categoryIds = {
-    expense: await importedCategoryId(userId, 'expense'),
-    income: await importedCategoryId(userId, 'income'),
+  const expenseCat = await importedCategoryId(userId, 'expense');
+  const incomeCat = await importedCategoryId(userId, 'income');
+  const categoryIds: CategoryIds = {
+    expense: expenseCat,
+    income: incomeCat,
+    learned: {
+      expense: await learnedCategories(db(), userId, 'expense', expenseCat),
+      income: await learnedCategories(db(), userId, 'income', incomeCat),
+    },
   };
   // Das mais antigas para as mais recentes, para o histórico ficar contínuo se o tempo acabar.
   for (const t of [...txs].sort((a, b) => a.date.localeCompare(b.date))) {
@@ -251,7 +265,14 @@ export function isInternalTransfer(t: { description?: string | null; category?: 
   );
 }
 
-type CategoryIds = { expense: string; income: string };
+type CategoryIds = {
+  expense: string;
+  income: string;
+  /** Categoria que o usuário já escolheu para a mesma descrição (ver category-rules). */
+  learned: { expense: Map<string, string>; income: Map<string, string> };
+};
+const categoryFor = (ids: CategoryIds, kind: 'expense' | 'income', name: string) =>
+  ids.learned[kind].get(descriptionKey(name) ?? '') ?? ids[kind];
 type BankRow = typeof banks.$inferSelect;
 type BankTransactionRow = typeof bankTransactions.$inferSelect;
 
@@ -279,7 +300,7 @@ async function createImportedEntry(
   if (row.type === 'expense') {
     const [e] = await tx
       .insert(expenses)
-      .values({ ...common, category_id: categoryIds.expense })
+      .values({ ...common, category_id: categoryFor(categoryIds, 'expense', name) })
       .onConflictDoNothing()
       .returning();
     if (!e) return;
@@ -299,7 +320,7 @@ async function createImportedEntry(
   } else {
     const [i] = await tx
       .insert(incomes)
-      .values({ ...common, category_id: categoryIds.income })
+      .values({ ...common, category_id: categoryFor(categoryIds, 'income', name) })
       .onConflictDoNothing()
       .returning();
     if (!i) return;
@@ -449,6 +470,7 @@ async function syncCardAccount(
     .sort((a, b) => a.date.localeCompare(b.date));
   if (purchases.length) {
     const categoryId = await importedCategoryId(userId, 'expense');
+    const learned = await learnedCategories(db(), userId, 'expense', categoryId);
     const known = new Set(
       (
         await db()
@@ -467,7 +489,7 @@ async function syncCardAccount(
           .insert(expenses)
           .values({
             user_id: userId,
-            category_id: categoryId,
+            category_id: learned.get(descriptionKey(plan.name) ?? '') ?? categoryId,
             credit_card_id: card.id,
             holder_id: card.holder_id,
             name: plan.name.slice(0, 140),
@@ -588,7 +610,7 @@ export function invoiceDueDate(purchase: string, closingDay: number | null, dueD
   return addMonths(purchase.slice(0, 8) + '01', dueMonth, dueDay);
 }
 
-async function importedCategoryId(userId: string, type: 'expense' | 'income'): Promise<string> {
+export async function importedCategoryId(userId: string, type: 'expense' | 'income'): Promise<string> {
   const [found] = await db()
     .select({ id: categories.id })
     .from(categories)
@@ -648,6 +670,8 @@ function mapIndexer(rateType?: string | null): 'cdi' | 'selic' | 'ipca' | 'prefi
 type InvestmentOwner = { bankId: string | null; holderId: string | null; institution: string | null };
 
 const GROUP_PREFIX = 'grp:';
+/** Aplicação do Pluggy, ou grupo delas; `goalId` é a meta herdada das aplicações agrupadas. */
+type GroupedInvestment = PluggyInvestment & { goalId?: string | null };
 const IMPORT_NOTE = 'Importado automaticamente via Open Finance.';
 const groupKey = (p: PluggyInvestment) =>
   [p.type, p.subtype ?? '', p.issuerCNPJ ?? p.issuer ?? p.name, p.rateType ?? '', p.rate ?? ''].join('|').toUpperCase();
@@ -687,7 +711,7 @@ export async function groupInvestments(
   userId: string,
   itemId: string,
   list: PluggyInvestment[],
-): Promise<PluggyInvestment[]> {
+): Promise<GroupedInvestment[]> {
   const importedRows = list.length
     ? await db()
         .select({
@@ -702,8 +726,8 @@ export async function groupInvestments(
     : [];
   const untouched = new Map(
     importedRows
-      .filter((r) => r.notes === IMPORT_NOTE && !r.goal_id && Number(r.moves) <= 1)
-      .map((r) => [r.external_id, r.id]),
+      .filter((r) => r.notes === IMPORT_NOTE && Number(r.moves) <= 1)
+      .map((r) => [r.external_id, { id: r.id, goal_id: r.goal_id }]),
   );
   const imported = new Set(importedRows.filter((r) => !untouched.has(r.external_id)).map((r) => r.external_id));
 
@@ -725,14 +749,27 @@ export async function groupInvestments(
       )
     : new Set<string | null>();
 
-  const out = list.filter((p) => imported.has(p.id));
+  const out: GroupedInvestment[] = list.filter((p) => imported.has(p.id));
   const merged: string[] = [];
-  for (const [id, members] of buckets) {
+  for (const [id, all] of buckets) {
+    // A meta vai junto para o grupo; se as aplicações avulsas estão em metas diferentes,
+    // elas continuam avulsas para não perder essa escolha.
+    const goals = new Set(all.filter((m) => untouched.has(m.id)).map((m) => untouched.get(m.id)!.goal_id ?? null));
+    const members = goals.size > 1 ? all.filter((m) => !untouched.has(m.id)) : all;
+    if (goals.size > 1) out.push(...all.filter((m) => untouched.has(m.id)));
+    if (!members.length) continue;
     if (members.length === 1 && !existingGroups.has(id)) {
       out.push(members[0]!);
       continue;
     }
-    for (const m of members) if (untouched.has(m.id)) merged.push(untouched.get(m.id)!);
+    for (const m of members) if (untouched.has(m.id)) merged.push(untouched.get(m.id)!.id);
+    const goal = goals.size === 1 ? [...goals][0]! : null;
+    if (goal && existingGroups.has(id)) {
+      await db()
+        .update(investments)
+        .set({ goal_id: goal, updated_at: new Date() })
+        .where(and(eq(investments.user_id, userId), eq(investments.external_id, id), isNull(investments.goal_id)));
+    }
     const active = members.filter(isActive);
     const sum = (f: (p: PluggyInvestment) => number) => Math.round(active.reduce((s, p) => s + f(p), 0) * 100) / 100;
     const first = members[0]!;
@@ -750,6 +787,7 @@ export async function groupInvestments(
       date: dates[0] ?? first.date ?? null,
       dueDate: null,
       status: active.length ? 'ACTIVE' : 'TOTAL_WITHDRAWAL',
+      goalId: goal,
     });
   }
   // As aplicações avulsas que entraram num grupo saem da carteira (o grupo as substitui).
@@ -797,7 +835,7 @@ async function syncGroupedValue(userId: string, row: typeof investments.$inferSe
   return true;
 }
 
-async function syncInvestment(userId: string, owner: InvestmentOwner, p: PluggyInvestment, summary: SyncSummary) {
+async function syncInvestment(userId: string, owner: InvestmentOwner, p: GroupedInvestment, summary: SyncSummary) {
   const current = Math.max(0, Number(p.balance ?? p.amount ?? 0));
   const invested = Math.max(0, Number(p.amountOriginal ?? p.amount ?? p.balance ?? 0));
   const [existing] = await db()
@@ -855,6 +893,7 @@ async function syncInvestment(userId: string, owner: InvestmentOwner, p: PluggyI
         ticker: p.code && /^[A-Za-z0-9.\-]{1,20}$/.test(p.code) ? p.code.toUpperCase() : null,
         notes: IMPORT_NOTE,
         external_id: p.id,
+        goal_id: p.goalId ?? null,
       })
       .onConflictDoNothing()
       .returning();
