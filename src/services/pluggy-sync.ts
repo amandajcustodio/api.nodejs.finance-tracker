@@ -52,6 +52,10 @@ export interface SyncSummary {
   /** Despesas/receitas criadas a partir de transações da conta. */
   bank_entries: number;
   investments: number;
+  /** Cópias de compras parceladas removidas (importadas em duplicidade por versões antigas). */
+  card_duplicates_removed: number;
+  /** Compras canceladas por estorno no cartão. */
+  card_refunds: number;
   errors: string[];
   /** true quando o tempo da chamada acabou antes de importar tudo: chame de novo para continuar. */
   partial: boolean;
@@ -98,6 +102,8 @@ export async function syncUser(userId: string): Promise<SyncSummary> {
     card_expenses: 0,
     bank_entries: 0,
     investments: 0,
+    card_duplicates_removed: 0,
+    card_refunds: 0,
     errors: [],
     partial: false,
   };
@@ -465,9 +471,10 @@ async function syncCardAccount(
 
   void from;
   // Compras (valor positivo). Pagamentos de fatura/estornos (negativos) são ignorados aqui.
-  const purchases = (await client.getTransactions(acc.id, addDays(to, -HISTORY_DAYS), to))
-    .filter((t) => t.amount >= 0.01)
-    .sort((a, b) => a.date.localeCompare(b.date));
+  const cardTxs = (await client.getTransactions(acc.id, addDays(to, -HISTORY_DAYS), to)).sort((a, b) =>
+    a.date.localeCompare(b.date),
+  );
+  const purchases = cardTxs.filter((t) => t.amount >= 0.01);
   if (purchases.length) {
     const categoryId = await importedCategoryId(userId, 'expense');
     const learned = await learnedCategories(db(), userId, 'expense', categoryId);
@@ -479,10 +486,52 @@ async function syncCardAccount(
           .where(and(eq(expenses.user_id, userId), isNotNull(expenses.external_id)))
       ).map((r) => r.external_id),
     );
+    // Compras parceladas já importadas neste cartão: reconhece as que entraram com a chave
+    // antiga (que incluía o valor) e as cópias criadas por ela.
+    const parcels = (
+      await db()
+        .select({
+          id: expenses.id,
+          external_id: expenses.external_id,
+          name: expenses.name,
+          count: expenses.installment_count,
+          category_id: expenses.category_id,
+          notes: expenses.notes,
+          first_due: sql<string>`(select min(ei.due_date)::text from expense_installments ei where ei.expense_id = "expenses"."id")`,
+        })
+        .from(expenses)
+        .where(and(eq(expenses.credit_card_id, card.id), sql`${expenses.external_id} like 'parc:%'`))
+    ).map((r) => ({ ...r, first_due: String(r.first_due ?? '').slice(0, 10) }));
+    const byKey = new Map(parcels.map((r) => [r.external_id, r]));
+    const claimed = new Set<string>();
+    const near = (a: string, b: string) => Math.abs(Date.parse(a) - Date.parse(b)) <= 31 * 86_400_000;
+    const sameParcel = (r: (typeof parcels)[number], name: string, count: number, firstDue: string) =>
+      r.name === name && r.count === count && !!r.first_due && near(r.first_due, firstDue);
+    let completed = true;
+
     for (const t of purchases) {
       const plan = planCardPurchase(t, card.id, card.closing_day, card.due_day);
-      if (known.has(plan.externalId)) continue;
-      if (outOfTime(summary)) break;
+      if (known.has(plan.externalId)) {
+        const row = byKey.get(plan.externalId);
+        if (row) claimed.add(row.id);
+        continue;
+      }
+      if (plan.installments.length > 1) {
+        const firstDue = plan.installments[0]!.due_date;
+        const legacy = parcels.find((r) => !claimed.has(r.id) && sameParcel(r, plan.name.slice(0, 140), plan.installments.length, firstDue));
+        if (legacy) {
+          // Mesma compra importada com a chave antiga: passa a usar a nova (não duplica).
+          await db().update(expenses).set({ external_id: plan.externalId, updated_at: new Date() }).where(eq(expenses.id, legacy.id));
+          claimed.add(legacy.id);
+          known.add(plan.externalId);
+          byKey.set(plan.externalId, legacy);
+          continue;
+        }
+      }
+      if (outOfTime(summary)) {
+        completed = false;
+        break;
+      }
       known.add(plan.externalId);
       const inserted = await db().transaction(async (tx) => {
         const [e] = await tx
@@ -503,9 +552,29 @@ async function syncCardAccount(
           .returning();
         if (!e) return false; // compra (ou outra parcela da mesma compra) já importada
         await tx.insert(expenseInstallments).values(plan.installments.map((i) => ({ expense_id: e.id, ...i })));
-        return true;
+        return e;
       });
-      if (inserted) summary.card_expenses++;
+      if (inserted) {
+        summary.card_expenses++;
+        claimed.add(inserted.id);
+      }
+    }
+
+    // Cópias da mesma compra parcelada (criadas pela chave antiga), sem edição do usuário: saem.
+    if (completed) {
+      const claimedRows = parcels.filter((r) => claimed.has(r.id));
+      const copies = parcels.filter(
+        (r) =>
+          !claimed.has(r.id) &&
+          r.category_id === categoryId &&
+          r.notes === IMPORT_NOTE &&
+          claimedRows.some((c) => sameParcel(c, r.name, r.count, r.first_due)),
+      );
+      if (copies.length) {
+        await db().delete(expenses).where(inArray(expenses.id, copies.map((r) => r.id)));
+        summary.card_duplicates_removed += copies.length;
+      }
+      await applyCardRefunds(card.id, card.closing_day, card.due_day, cardTxs, summary);
     }
   }
 
@@ -548,6 +617,74 @@ export interface CardPurchasePlan {
   }[];
 }
 
+const REFUND_MARK = 'Estornado no cartão';
+/** "Estorno de compra", "Estorno de iFood", "Crédito de \"Loja\"" — mas não o crédito do parcelamento de fatura. */
+const isRefund = (t: PluggyTransaction) =>
+  t.amount <= -0.01 &&
+  !isInternalTransfer(t) &&
+  /^(ESTORNO|CR[EÉ]DITO DE)\b/i.test(t.description.trim()) &&
+  !/PARCELAMENTO/i.test(t.description);
+
+/**
+ * Estornos no cartão cancelam a compra correspondente: mesmo valor, até 90 dias antes.
+ * Se o valor é o de uma parcela e a compra foi até 31 dias antes, a compra parcelada inteira
+ * foi cancelada. Cada estorno é usado uma vez só (fica anotado na despesa).
+ */
+async function applyCardRefunds(
+  cardId: string,
+  closingDay: number | null,
+  dueDay: number | null,
+  txs: PluggyTransaction[],
+  summary: SyncSummary,
+) {
+  const refunds = txs.filter(isRefund);
+  if (!refunds.length) return;
+  const rows = await db()
+    .select({ id: expenses.id, external_id: expenses.external_id, notes: expenses.notes })
+    .from(expenses)
+    .where(and(eq(expenses.credit_card_id, cardId), isNotNull(expenses.external_id)));
+  const byExternal = new Map(rows.map((r) => [r.external_id, r]));
+  const used = new Set(rows.flatMap((r) => [...(r.notes ?? '').matchAll(/\[estorno:([^\]]+)\]/g)].map((m) => m[1])));
+  const cancelled = new Set(rows.filter((r) => (r.notes ?? '').includes('[estorno:')).map((r) => r.id));
+  const day = (iso: string) => toBrazilDate(iso);
+  const candidates = txs
+    .filter((t) => t.amount >= 0.01)
+    .map((t) => ({ t, plan: planCardPurchase(t, cardId, closingDay, dueDay) }));
+
+  for (const r of refunds) {
+    if (used.has(r.id)) continue;
+    const amount = Math.round(Math.abs(r.amount) * 100);
+    const rDay = day(r.date);
+    const match = candidates
+      .filter(({ t, plan }) => {
+        const row = byExternal.get(plan.externalId);
+        if (!row || cancelled.has(row.id)) return false;
+        const tDay = day(t.date);
+        const age = (Date.parse(rDay) - Date.parse(tDay)) / 86_400_000;
+        if (age < 0 || age > 90) return false;
+        const whole = Math.round(plan.total * 100) === amount;
+        const oneInstallment = plan.installments.length > 1 && Math.round(t.amount * 100) === amount && age <= 31;
+        return whole || oneInstallment;
+      })
+      .pop(); // a mais recente antes do estorno
+    if (!match) continue;
+    const row = byExternal.get(match.plan.externalId)!;
+    await db().transaction(async (tx) => {
+      await tx
+        .update(expenseInstallments)
+        .set({ status: 'canceled', payment_date: null, updated_at: new Date() })
+        .where(eq(expenseInstallments.expense_id, row.id));
+      await tx
+        .update(expenses)
+        .set({ notes: `${row.notes ?? ''} ${REFUND_MARK} [estorno:${r.id}]`.trim().slice(0, 500), updated_at: new Date() })
+        .where(eq(expenses.id, row.id));
+    });
+    used.add(r.id);
+    cancelled.add(row.id);
+    summary.card_refunds++;
+  }
+}
+
 /**
  * Monta a despesa de uma compra no cartão.
  *  - À vista: uma parcela, na fatura da data da compra.
@@ -565,11 +702,14 @@ export function planCardPurchase(
   const meta = t.creditCardMetadata;
   const total = meta?.totalInstallments && meta.totalInstallments > 1 ? Math.min(meta.totalInstallments, 480) : 1;
   const posted = toBrazilDate(t.date);
+  // Vencimento da fatura em que a transação entra: o banco informa o mês (ex.: Nubank); senão, calcula.
+  const forecast = meta?.billForecastDate && /^\d{4}-\d{2}$/.test(meta.billForecastDate) ? meta.billForecastDate : null;
+  const billDue = forecast && dueDay ? addMonths(`${forecast}-01`, 0, dueDay) : null;
   const settle = (due: string) =>
     due < today ? { status: 'paid' as const, payment_date: due } : { status: 'pending' as const, payment_date: null };
 
   if (total === 1) {
-    const due = invoiceDueDate(posted, closingDay, dueDay);
+    const due = billDue ?? invoiceDueDate(posted, closingDay, dueDay);
     return {
       externalId: t.id,
       name: t.description || 'Compra no cartão',
@@ -582,13 +722,18 @@ export function planCardPurchase(
   const purchase = meta?.purchaseDate ? toBrazilDate(meta.purchaseDate) : null;
   // Alguns bancos lançam cada parcela na data da fatura; outros repetem a data da compra.
   const dueN =
-    purchase && purchase === posted && n > 1
+    billDue ??
+    (purchase && purchase === posted && n > 1
       ? addMonths(invoiceDueDate(purchase, closingDay, dueDay), n - 1, dueDay ?? undefined)
-      : invoiceDueDate(posted, closingDay, dueDay);
+      : invoiceDueDate(posted, closingDay, dueDay));
   const day = dueDay ?? Number(dueN.slice(8, 10));
   const firstDue = addMonths(dueN, -(n - 1), day);
   const name = purchaseBaseName(t.description);
-  const key = [cardId, name.toUpperCase(), total, Math.round(t.amount * 100), purchase ?? firstDue.slice(0, 7)].join('|');
+  // A data/hora da compra é a mesma em todas as parcelas; o valor não (o banco arredonda os
+  // centavos de um jeito na 1ª parcela e de outro nas demais), então só entra sem a data.
+  const key = meta?.purchaseDate
+    ? [cardId, name.toUpperCase(), total, meta.purchaseDate.slice(0, 16)].join('|')
+    : [cardId, name.toUpperCase(), total, Math.round(t.amount * 100), firstDue.slice(0, 7)].join('|');
   const installments = Array.from({ length: total }, (_, i) => {
     const due = addMonths(firstDue, i, day);
     return { installment_number: i + 1, amount: money(t.amount), due_date: due, ...settle(due) };
@@ -719,7 +864,7 @@ export async function groupInvestments(
           external_id: investments.external_id,
           notes: investments.notes,
           goal_id: investments.goal_id,
-          moves: sql<number>`(select count(*) from ${investmentMovements} m where m.investment_id = ${investments.id})::int`,
+          moves: sql<number>`(select count(*) from investment_movements m where m.investment_id = "investments"."id")::int`,
         })
         .from(investments)
         .where(and(eq(investments.user_id, userId), inArray(investments.external_id, list.map((p) => p.id))))
