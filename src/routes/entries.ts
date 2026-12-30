@@ -9,6 +9,8 @@ import { amount, entryType, frequency, isoDate, name, notes, scope, uuid } from 
 import { badRequest } from '../lib/errors.js';
 import { addMonths, generateInstallments, money, resolveInstallmentCount, todayBR } from '../lib/finance.js';
 import { toExpense, toExpenseInstallment, toIncome, toIncomeInstallment } from '../lib/mappers.js';
+import { applyLearnedCategory, type EntryKind } from '../services/category-rules.js';
+import { importedCategoryId } from '../services/pluggy-sync.js';
 import {
   cancelExpenseInstallment,
   cancelIncomeInstallment,
@@ -67,6 +69,19 @@ const updateSchema = z.strictObject({
 const settleSchema = z.strictObject({ payment_date: isoDate, bank_id: uuid });
 
 // ═══ EXPENSES ═══════════════════════════════════════════════════════════════
+
+/** Lançamento importado mudou de categoria: os iguais que ainda estão em "Importado" seguem. */
+async function learnFromEdit(
+  userId: string,
+  kind: EntryKind,
+  before: { external_id: string | null; category_id: string; name: string },
+  after: { category_id: string; name: string },
+): Promise<number> {
+  if (!before.external_id || before.category_id === after.category_id) return 0;
+  const imported = await importedCategoryId(userId, kind);
+  return applyLearnedCategory(db(), userId, kind, before.name, after.category_id, imported);
+}
+
 export const expenseRoutes = new Hono<AppEnv>()
   .get('/', async (c) => {
     const rows = await db()
@@ -155,7 +170,7 @@ export const expenseRoutes = new Hono<AppEnv>()
       c,
       updateSchema.extend({ credit_card_id: uuid.nullable().optional(), event_id: uuid.nullable().optional() }),
     );
-    await ownedExpense(db(), userId, id);
+    const before = await ownedExpense(db(), userId, id);
     await assertHolderAndEvent(db(), userId, input);
     if (input.category_id) await ownedCategory(db(), userId, input.category_id, 'expense');
     if (input.credit_card_id) await ownedCard(db(), userId, input.credit_card_id);
@@ -174,6 +189,8 @@ export const expenseRoutes = new Hono<AppEnv>()
       })
       .where(and(eq(expenses.id, id), eq(expenses.user_id, userId)))
       .returning();
+    const learned = await learnFromEdit(userId, 'expense', before, row);
+    c.header('X-Learned-Category', String(learned));
     return c.json(toExpense(row));
   })
   .patch('/installments/:id', async (c) => {
@@ -356,7 +373,7 @@ export const incomeRoutes = new Hono<AppEnv>()
     const userId = c.get('userId');
     const id = uuid.parse(c.req.param('id'));
     const input = await body(c, updateSchema);
-    await ownedIncome(db(), userId, id);
+    const before = await ownedIncome(db(), userId, id);
     await assertHolderAndEvent(db(), userId, input);
     if (input.category_id) await ownedCategory(db(), userId, input.category_id, 'income');
     const [row] = await db()
@@ -372,6 +389,8 @@ export const incomeRoutes = new Hono<AppEnv>()
       })
       .where(and(eq(incomes.id, id), eq(incomes.user_id, userId)))
       .returning();
+    const learned = await learnFromEdit(userId, 'income', before, row);
+    c.header('X-Learned-Category', String(learned));
     return c.json(toIncome(row));
   })
   .patch('/installments/:id', async (c) => {

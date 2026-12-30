@@ -697,6 +697,25 @@ describe('API', () => {
       assert.ok(parcelInst.some((p: { status: string }) => p.status === 'pending'));
       assert.equal(boot.expenses.filter((e: { name: string }) => e.name.startsWith('LOJA X')).length, 1);
 
+      // Salário: marcado uma vez como "Salário", os iguais seguem — os já importados e os próximos.
+      tx.push(
+        { id: 'tx-s1', accountId: 'acc-bank', description: 'CREDITO DE SALARIO   CNPJ 0457 0001', date: daysAfterFirstDue(5), amount: 1428.87, type: 'CREDIT', status: 'POSTED', category: 'Salary' },
+        { id: 'tx-s2', accountId: 'acc-bank', description: 'CREDITO DE SALARIO   CNPJ 0457 0002', date: daysAfterFirstDue(5), amount: 874.93, type: 'CREDIT', status: 'POSTED', category: 'Salary' },
+      );
+      await a.post('/integrations/pluggy/sync');
+      const salaries = () => a.get('/bootstrap').then((r) => r.body.incomes.filter((i: { name: string }) => i.name.startsWith('CREDITO DE SALARIO')));
+      const [sal1, sal2] = await salaries();
+      assert.ok(sal1 && sal2);
+      assert.equal(sal1.category_id, sal2.category_id, 'os dois entram em Importado');
+      const edit = await a.patch(`/incomes/${sal1.id}`, { category_id: incomeCategory });
+      assert.equal(edit.status, 200);
+      assert.ok((await salaries()).every((i: { category_id: string }) => i.category_id === incomeCategory), 'o outro salário segue');
+      tx.push({ id: 'tx-s3', accountId: 'acc-bank', description: 'CREDITO DE SALARIO   CNPJ 0457 0003', date: daysAfterFirstDue(6), amount: 1995.38, type: 'CREDIT', status: 'POSTED', category: 'Salary' });
+      await a.post('/integrations/pluggy/sync');
+      const all = await salaries();
+      assert.equal(all.length, 3);
+      assert.ok(all.every((i: { category_id: string }) => i.category_id === incomeCategory), 'o próximo salário já entra como Salário');
+
       // Mudar a pessoa do cartão leva junto as compras que seguiam a pessoa antiga.
       assert.equal((await a.patch(`/credit-cards/${card.body.id}`, { holder_id: null })).status, 200);
       let bootH = (await a.get('/bootstrap')).body;

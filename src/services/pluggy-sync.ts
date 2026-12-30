@@ -42,6 +42,7 @@ import { addMonths, money, todayBR } from '../lib/finance.js';
 import { payExpenseInstallment, receiveIncomeInstallment } from './settlement.js';
 import { PluggyClient, type PluggyAccount, type PluggyInvestment, type PluggyTransaction } from './pluggy-client.js';
 import { addMovement, setCurrentValue } from './portfolio.js';
+import { applyAllLearned, descriptionKey, learnedCategories } from './category-rules.js';
 
 export interface SyncSummary {
   accounts: number;
@@ -101,9 +102,16 @@ export async function syncUser(userId: string): Promise<SyncSummary> {
     partial: false,
   };
   deadlines.set(summary, Date.now() + TIME_BUDGET_MS);
-  for (const integration of await pluggyClientsFor(userId)) {
+  const integrations = await pluggyClientsFor(userId);
+  for (const integration of integrations) {
     if (outOfTime(summary)) break;
     await syncIntegration(userId, integration, summary);
+  }
+  // Categorias já escolhidas pelo usuário valem também para o que entrou antes delas.
+  if (integrations.length) {
+    for (const kind of ['expense', 'income'] as const) {
+      await applyAllLearned(db(), userId, kind, await importedCategoryId(userId, kind));
+    }
   }
   return summary;
 }
@@ -197,9 +205,15 @@ async function syncBankAccount(
         .where(and(eq(bankTransactions.bank_id, bank.id), isNotNull(bankTransactions.external_id)))
     ).map((r) => r.external_id),
   );
-  const categoryIds = {
-    expense: await importedCategoryId(userId, 'expense'),
-    income: await importedCategoryId(userId, 'income'),
+  const expenseCat = await importedCategoryId(userId, 'expense');
+  const incomeCat = await importedCategoryId(userId, 'income');
+  const categoryIds: CategoryIds = {
+    expense: expenseCat,
+    income: incomeCat,
+    learned: {
+      expense: await learnedCategories(db(), userId, 'expense', expenseCat),
+      income: await learnedCategories(db(), userId, 'income', incomeCat),
+    },
   };
   // Das mais antigas para as mais recentes, para o histórico ficar contínuo se o tempo acabar.
   for (const t of [...txs].sort((a, b) => a.date.localeCompare(b.date))) {
@@ -251,7 +265,14 @@ export function isInternalTransfer(t: { description?: string | null; category?: 
   );
 }
 
-type CategoryIds = { expense: string; income: string };
+type CategoryIds = {
+  expense: string;
+  income: string;
+  /** Categoria que o usuário já escolheu para a mesma descrição (ver category-rules). */
+  learned: { expense: Map<string, string>; income: Map<string, string> };
+};
+const categoryFor = (ids: CategoryIds, kind: 'expense' | 'income', name: string) =>
+  ids.learned[kind].get(descriptionKey(name) ?? '') ?? ids[kind];
 type BankRow = typeof banks.$inferSelect;
 type BankTransactionRow = typeof bankTransactions.$inferSelect;
 
@@ -279,7 +300,7 @@ async function createImportedEntry(
   if (row.type === 'expense') {
     const [e] = await tx
       .insert(expenses)
-      .values({ ...common, category_id: categoryIds.expense })
+      .values({ ...common, category_id: categoryFor(categoryIds, 'expense', name) })
       .onConflictDoNothing()
       .returning();
     if (!e) return;
@@ -299,7 +320,7 @@ async function createImportedEntry(
   } else {
     const [i] = await tx
       .insert(incomes)
-      .values({ ...common, category_id: categoryIds.income })
+      .values({ ...common, category_id: categoryFor(categoryIds, 'income', name) })
       .onConflictDoNothing()
       .returning();
     if (!i) return;
@@ -449,6 +470,7 @@ async function syncCardAccount(
     .sort((a, b) => a.date.localeCompare(b.date));
   if (purchases.length) {
     const categoryId = await importedCategoryId(userId, 'expense');
+    const learned = await learnedCategories(db(), userId, 'expense', categoryId);
     const known = new Set(
       (
         await db()
@@ -467,7 +489,7 @@ async function syncCardAccount(
           .insert(expenses)
           .values({
             user_id: userId,
-            category_id: categoryId,
+            category_id: learned.get(descriptionKey(plan.name) ?? '') ?? categoryId,
             credit_card_id: card.id,
             holder_id: card.holder_id,
             name: plan.name.slice(0, 140),
@@ -588,7 +610,7 @@ export function invoiceDueDate(purchase: string, closingDay: number | null, dueD
   return addMonths(purchase.slice(0, 8) + '01', dueMonth, dueDay);
 }
 
-async function importedCategoryId(userId: string, type: 'expense' | 'income'): Promise<string> {
+export async function importedCategoryId(userId: string, type: 'expense' | 'income'): Promise<string> {
   const [found] = await db()
     .select({ id: categories.id })
     .from(categories)
