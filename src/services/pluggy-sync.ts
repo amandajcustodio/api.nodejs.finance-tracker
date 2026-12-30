@@ -122,7 +122,8 @@ async function syncIntegration(userId: string, { cfg, client }: Integration, sum
         institution: item.connector?.name?.slice(0, 80) ?? null,
       };
       try {
-        for (const inv of await client.getInvestments(itemId)) await syncInvestment(userId, owner, inv, summary);
+        const list = await groupInvestments(userId, itemId, await client.getInvestments(itemId));
+        for (const inv of list) await syncInvestment(userId, owner, inv, summary);
       } catch (err) {
         errors.push(`Investimentos da conexão ${itemId}: ${(err as Error).message}`.slice(0, 200));
       }
@@ -608,6 +609,142 @@ function mapIndexer(rateType?: string | null): 'cdi' | 'selic' | 'ipca' | 'prefi
 
 type InvestmentOwner = { bankId: string | null; holderId: string | null; institution: string | null };
 
+const GROUP_PREFIX = 'grp:';
+const groupKey = (p: PluggyInvestment) =>
+  [p.type, p.subtype ?? '', p.issuerCNPJ ?? p.issuer ?? p.name, p.rateType ?? '', p.rate ?? ''].join('|').toUpperCase();
+const isActive = (p: PluggyInvestment) => p.status !== 'TOTAL_WITHDRAWAL' && Number(p.balance ?? p.amount ?? 0) > 0;
+
+/** "NU FINANCEIRA S.A. - SOCIEDADE DE CRÉDITO..." → "Nu Financeira" */
+function shortIssuer(issuer: string): string {
+  const base = issuer.split(/\s+-\s+|\s+S\.?\s?A\.?(\s|$)|,/)[0]!.trim();
+  return base
+    .toLowerCase()
+    .replace(/(^|\s)\p{L}/gu, (m) => m.toUpperCase())
+    .slice(0, 60);
+}
+
+/** Nome legível de um grupo: "CDB Nu Financeira 100% CDI". */
+export function groupedInvestmentName(p: PluggyInvestment): string {
+  const parts = [p.subtype && !/^OTHER/i.test(p.subtype) ? p.subtype.replace(/_/g, ' ') : null];
+  parts.push(p.issuer ? shortIssuer(p.issuer) : p.name.slice(0, 60));
+  if (p.rate !== null && p.rate !== undefined && Number.isFinite(p.rate)) {
+    const rate = String(Number(p.rate)).replace('.', ',');
+    const rt = (p.rateType ?? '').toUpperCase();
+    if (rt === 'CDI' || rt === 'SELIC') parts.push(`${rate}% ${rt}`);
+    else if (rt.includes('IPCA')) parts.push(`IPCA + ${rate}%`);
+    else if (rt.includes('PRE')) parts.push(`${rate}% a.a.`);
+  }
+  return parts.filter(Boolean).join(' ').slice(0, 140);
+}
+
+/**
+ * Algumas instituições (ex.: caixinhas do Nubank) mandam cada depósito como uma aplicação
+ * separada, todas com o mesmo nome. Aplicações iguais (tipo, emissor, indexador e taxa) viram
+ * um único investimento com a soma dos saldos. Aplicações já importadas uma a uma continuam
+ * como estão; um grupo já existente continua agrupado mesmo que sobre só uma aplicação.
+ */
+export async function groupInvestments(
+  userId: string,
+  itemId: string,
+  list: PluggyInvestment[],
+): Promise<PluggyInvestment[]> {
+  const imported = list.length
+    ? new Set(
+        (
+          await db()
+            .select({ external_id: investments.external_id })
+            .from(investments)
+            .where(and(eq(investments.user_id, userId), inArray(investments.external_id, list.map((p) => p.id))))
+        ).map((r) => r.external_id),
+      )
+    : new Set<string | null>();
+
+  const buckets = new Map<string, PluggyInvestment[]>();
+  for (const p of list) {
+    if (imported.has(p.id)) continue;
+    const id = GROUP_PREFIX + sha256(`${itemId}|${groupKey(p)}`).slice(0, 56);
+    buckets.set(id, [...(buckets.get(id) ?? []), p]);
+  }
+  const groupIds = [...buckets.keys()];
+  const existingGroups = groupIds.length
+    ? new Set(
+        (
+          await db()
+            .select({ external_id: investments.external_id })
+            .from(investments)
+            .where(and(eq(investments.user_id, userId), inArray(investments.external_id, groupIds)))
+        ).map((r) => r.external_id),
+      )
+    : new Set<string | null>();
+
+  const out = list.filter((p) => imported.has(p.id));
+  for (const [id, members] of buckets) {
+    if (members.length === 1 && !existingGroups.has(id)) {
+      out.push(members[0]!);
+      continue;
+    }
+    const active = members.filter(isActive);
+    const sum = (f: (p: PluggyInvestment) => number) => Math.round(active.reduce((s, p) => s + f(p), 0) * 100) / 100;
+    const first = members[0]!;
+    const dates = active.map((p) => p.purchaseDate ?? p.date).filter((d): d is string => !!d).sort();
+    out.push({
+      ...first,
+      id,
+      name: groupedInvestmentName(first),
+      balance: sum((p) => Math.max(0, Number(p.balance ?? p.amount ?? 0))),
+      amount: null,
+      amountOriginal: sum((p) => Math.max(0, Number(p.amountOriginal ?? p.amount ?? p.balance ?? 0))),
+      quantity: null,
+      code: null,
+      purchaseDate: dates[0] ?? null,
+      date: dates[0] ?? first.date ?? null,
+      dueDate: null,
+      status: active.length ? 'ACTIVE' : 'TOTAL_WITHDRAWAL',
+    });
+  }
+  return out;
+}
+
+/**
+ * Grupo já importado: a diferença no total aplicado vira aporte (novo depósito) ou resgate;
+ * o resto da variação é rendimento.
+ */
+async function syncGroupedValue(userId: string, row: typeof investments.$inferSelect, current: number, invested: number) {
+  const oldInvested = Number(row.invested_amount);
+  const delta = Math.round((invested - oldInvested) * 100) / 100;
+  if (Math.abs(delta) < 0.01) {
+    if (money(current) !== row.current_value) await setCurrentValue(db(), row, current, 'pluggy');
+    return money(current) !== row.current_value;
+  }
+  await db().transaction(async (tx) => {
+    if (delta > 0) {
+      // valor da posição antiga = total de hoje − o que entrou agora
+      await setCurrentValue(tx, row, Math.max(0, current - delta), 'pluggy');
+      await addMovement(tx, userId, row.id, {
+        type: 'contribution',
+        date: todayBR(),
+        amount: delta,
+        notes: 'Novo depósito identificado via Open Finance',
+      });
+    } else {
+      // resgate proporcional: antes do resgate a posição valia current × aplicado antigo / aplicado novo
+      const before = invested > 0 ? Math.round(((current * oldInvested) / invested) * 100) / 100 : Number(row.current_value);
+      const withdrawn = Math.round((before - current) * 100) / 100;
+      await setCurrentValue(tx, row, before, 'pluggy');
+      if (withdrawn >= 0.01) {
+        const [fresh] = await tx.select().from(investments).where(eq(investments.id, row.id));
+        await addMovement(tx, userId, row.id, {
+          type: 'withdrawal',
+          date: todayBR(),
+          amount: Math.min(withdrawn, Number(fresh!.current_value)),
+          notes: 'Resgate identificado via Open Finance',
+        });
+      }
+    }
+  });
+  return true;
+}
+
 async function syncInvestment(userId: string, owner: InvestmentOwner, p: PluggyInvestment, summary: SyncSummary) {
   const current = Math.max(0, Number(p.balance ?? p.amount ?? 0));
   const invested = Math.max(0, Number(p.amountOriginal ?? p.amount ?? p.balance ?? 0));
@@ -630,6 +767,10 @@ async function syncInvestment(userId: string, owner: InvestmentOwner, p: PluggyI
       }
       return;
     }
+    if (p.id.startsWith(GROUP_PREFIX)) {
+      if (await syncGroupedValue(userId, existing, current, invested)) summary.investments++;
+      return;
+    }
     if (money(current) !== existing.current_value) {
       await setCurrentValue(db(), existing, current, 'pluggy');
       summary.investments++;
@@ -639,7 +780,8 @@ async function syncInvestment(userId: string, owner: InvestmentOwner, p: PluggyI
 
   if (p.status === 'TOTAL_WITHDRAWAL' || invested < 0.01) return;
   const { type, taxExempt } = mapPluggyInvestment(p);
-  const start = p.date ? toBrazilDate(p.date) : todayBR();
+  const applied = p.purchaseDate ?? p.date;
+  const start = applied ? toBrazilDate(applied) : todayBR();
   const maturity = p.dueDate ? toBrazilDate(p.dueDate) : null;
   await db().transaction(async (tx) => {
     const [created] = await tx
