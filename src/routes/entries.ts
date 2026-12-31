@@ -1,5 +1,5 @@
 /** Lançamentos: despesas e receitas, com suas parcelas. */
-import { and, asc, eq, gte, lte } from 'drizzle-orm';
+import { and, asc, eq, gte, inArray, lte } from 'drizzle-orm';
 import { Hono } from 'hono';
 import { z } from 'zod';
 import { db, type Tx } from '../db/client.js';
@@ -7,7 +7,7 @@ import { expenseInstallments, expenses, incomeInstallments, incomes } from '../d
 import { body, type AppEnv } from '../http/types.js';
 import { amount, entryType, frequency, isoDate, name, notes, scope, uuid } from '../http/validation.js';
 import { badRequest } from '../lib/errors.js';
-import { addMonths, generateInstallments, money, resolveInstallmentCount, todayBR } from '../lib/finance.js';
+import { addMonths, generateInstallments, money, planFixedEnd, resolveInstallmentCount, todayBR } from '../lib/finance.js';
 import { toExpense, toExpenseInstallment, toIncome, toIncomeInstallment } from '../lib/mappers.js';
 import { applyLearnedCategory, type EntryKind } from '../services/category-rules.js';
 import { importedCategoryId } from '../services/pluggy-sync.js';
@@ -53,9 +53,26 @@ const createSchema = z.strictObject({
   first_due_date: isoDate,
   installment_count: z.number().int().min(1).max(480),
   frequency: frequency.nullable(),
+  /** Só para fixas: último vencimento (inclusive). Sem data → 24 ocorrências. */
+  end_date: isoDate.nullable().optional(),
   notes,
   holder_id: uuid.nullable().default(null),
 });
+
+const endDateSchema = z.strictObject({ end_date: isoDate });
+
+function assertEndDate(input: { type: string; first_due_date: string; end_date?: string | null }) {
+  if (input.type === 'fixed' && input.end_date && input.end_date < input.first_due_date) {
+    throw badRequest('A data final deve ser igual ou posterior ao primeiro vencimento.');
+  }
+}
+
+const fixedCount = (input: z.infer<typeof createSchema>, freq: z.infer<typeof frequency> | null) =>
+  resolveInstallmentCount(input.type, input.installment_count, {
+    firstDueDate: input.first_due_date,
+    frequency: freq,
+    endDate: input.end_date,
+  });
 
 const updateSchema = z.strictObject({
   name: name(140).optional(),
@@ -130,6 +147,7 @@ export const expenseRoutes = new Hono<AppEnv>()
       await ownedCategory(tx, userId, input.category_id, 'expense');
       if (input.credit_card_id) await ownedCard(tx, userId, input.credit_card_id);
       await assertHolderAndEvent(tx, userId, input);
+      assertEndDate(input);
       const freq = input.frequency ?? (input.type === 'fixed' ? 'monthly' : null);
       const [e] = await tx
         .insert(expenses)
@@ -142,7 +160,7 @@ export const expenseRoutes = new Hono<AppEnv>()
           name: input.name,
           type: input.type,
           total_amount: money(input.total_amount),
-          installment_count: resolveInstallmentCount(input.type, input.installment_count),
+          installment_count: fixedCount(input, freq),
           frequency: freq,
           notes: input.notes,
         })
@@ -156,6 +174,7 @@ export const expenseRoutes = new Hono<AppEnv>()
             installmentCount: input.installment_count,
             firstDueDate: input.first_due_date,
             frequency: freq,
+            endDate: input.end_date,
           }).map((p) => ({ ...p, expense_id: e.id })),
         )
         .returning();
@@ -192,6 +211,33 @@ export const expenseRoutes = new Hono<AppEnv>()
     const learned = await learnFromEdit(userId, 'expense', before, row);
     c.header('X-Learned-Category', String(learned));
     return c.json(toExpense(row));
+  })
+  .put('/:id/end-date', async (c) => {
+    const userId = c.get('userId');
+    const id = uuid.parse(c.req.param('id'));
+    const input = await body(c, endDateSchema);
+    const result = await db().transaction(async (tx) => {
+      const e = await ownedExpense(tx, userId, id);
+      if (e.type !== 'fixed' || !e.active) throw badRequest('Só despesas fixas ativas têm data final.');
+      const rows = await tx.select().from(expenseInstallments).where(eq(expenseInstallments.expense_id, id));
+      const plan = planFixedEnd(rows, e.frequency, input.end_date);
+      if (!plan) throw badRequest('A data final deve ser igual ou posterior ao primeiro vencimento.');
+      if (plan.remove.length) await tx.delete(expenseInstallments).where(inArray(expenseInstallments.id, plan.remove));
+      const added = plan.add.length
+        ? await tx.insert(expenseInstallments).values(plan.add.map((p) => ({ ...p, expense_id: id }))).returning()
+        : [];
+      const [row] = await tx
+        .update(expenses)
+        .set({ installment_count: plan.count, updated_at: new Date() })
+        .where(eq(expenses.id, id))
+        .returning();
+      return {
+        expenses: [toExpense(row)],
+        expense_installments: added.map(toExpenseInstallment),
+        removed_expense_installment_ids: plan.remove,
+      };
+    });
+    return c.json(result);
   })
   .patch('/installments/:id', async (c) => {
     const userId = c.get('userId');
@@ -338,6 +384,7 @@ export const incomeRoutes = new Hono<AppEnv>()
     const result = await db().transaction(async (tx) => {
       await ownedCategory(tx, userId, input.category_id, 'income');
       await assertHolderAndEvent(tx, userId, input);
+      assertEndDate(input);
       const freq = input.frequency ?? (input.type === 'fixed' ? 'monthly' : null);
       const [i] = await tx
         .insert(incomes)
@@ -348,7 +395,7 @@ export const incomeRoutes = new Hono<AppEnv>()
           name: input.name,
           type: input.type,
           total_amount: money(input.total_amount),
-          installment_count: resolveInstallmentCount(input.type, input.installment_count),
+          installment_count: fixedCount(input, freq),
           frequency: freq,
           notes: input.notes,
         })
@@ -362,6 +409,7 @@ export const incomeRoutes = new Hono<AppEnv>()
             installmentCount: input.installment_count,
             firstDueDate: input.first_due_date,
             frequency: freq,
+            endDate: input.end_date,
           }).map((p) => ({ ...p, income_id: i.id })),
         )
         .returning();
@@ -392,6 +440,33 @@ export const incomeRoutes = new Hono<AppEnv>()
     const learned = await learnFromEdit(userId, 'income', before, row);
     c.header('X-Learned-Category', String(learned));
     return c.json(toIncome(row));
+  })
+  .put('/:id/end-date', async (c) => {
+    const userId = c.get('userId');
+    const id = uuid.parse(c.req.param('id'));
+    const input = await body(c, endDateSchema);
+    const result = await db().transaction(async (tx) => {
+      const i = await ownedIncome(tx, userId, id);
+      if (i.type !== 'fixed' || !i.active) throw badRequest('Só receitas fixas ativas têm data final.');
+      const rows = await tx.select().from(incomeInstallments).where(eq(incomeInstallments.income_id, id));
+      const plan = planFixedEnd(rows, i.frequency, input.end_date);
+      if (!plan) throw badRequest('A data final deve ser igual ou posterior ao primeiro vencimento.');
+      if (plan.remove.length) await tx.delete(incomeInstallments).where(inArray(incomeInstallments.id, plan.remove));
+      const added = plan.add.length
+        ? await tx.insert(incomeInstallments).values(plan.add.map((p) => ({ ...p, income_id: id }))).returning()
+        : [];
+      const [row] = await tx
+        .update(incomes)
+        .set({ installment_count: plan.count, updated_at: new Date() })
+        .where(eq(incomes.id, id))
+        .returning();
+      return {
+        incomes: [toIncome(row)],
+        income_installments: added.map(toIncomeInstallment),
+        removed_income_installment_ids: plan.remove,
+      };
+    });
+    return c.json(result);
   })
   .patch('/installments/:id', async (c) => {
     const userId = c.get('userId');
