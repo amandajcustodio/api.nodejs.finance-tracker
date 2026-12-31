@@ -56,6 +56,8 @@ export interface SyncSummary {
   card_duplicates_removed: number;
   /** Compras canceladas por estorno no cartão. */
   card_refunds: number;
+  /** Compras à vista movidas para a fatura que o banco informa. */
+  card_redated: number;
   errors: string[];
   /** true quando o tempo da chamada acabou antes de importar tudo: chame de novo para continuar. */
   partial: boolean;
@@ -104,6 +106,7 @@ export async function syncUser(userId: string): Promise<SyncSummary> {
     investments: 0,
     card_duplicates_removed: 0,
     card_refunds: 0,
+    card_redated: 0,
     errors: [],
     partial: false,
   };
@@ -503,17 +506,88 @@ async function syncCardAccount(
         .where(and(eq(expenses.credit_card_id, card.id), sql`${expenses.external_id} like 'parc:%'`))
     ).map((r) => ({ ...r, first_due: String(r.first_due ?? '').slice(0, 10) }));
     const byKey = new Map(parcels.map((r) => [r.external_id, r]));
+    // Compras à vista já importadas: as que entraram com a fatura calculada pelo dia de
+    // fechamento são realinhadas à fatura informada pelo banco (se ninguém mexeu nelas).
+    const singles = new Map(
+      (
+        await db()
+          .select({
+            external_id: expenses.external_id,
+            notes: expenses.notes,
+            installment_id: expenseInstallments.id,
+            due_date: expenseInstallments.due_date,
+            status: expenseInstallments.status,
+            payment_date: expenseInstallments.payment_date,
+          })
+          .from(expenses)
+          .innerJoin(expenseInstallments, eq(expenseInstallments.expense_id, expenses.id))
+          .where(
+            and(
+              eq(expenses.credit_card_id, card.id),
+              eq(expenses.installment_count, 1),
+              isNotNull(expenses.external_id),
+              sql`${expenses.external_id} not like 'parc:%'`,
+            ),
+          )
+      ).map((r) => [r.external_id, r]),
+    );
+    const parcelInstallments = new Map<string, (typeof expenseInstallments.$inferSelect)[]>();
+    if (parcels.length) {
+      const rows = await db()
+        .select()
+        .from(expenseInstallments)
+        .where(inArray(expenseInstallments.expense_id, parcels.map((r) => r.id)));
+      for (const r of rows) parcelInstallments.set(r.expense_id, [...(parcelInstallments.get(r.expense_id) ?? []), r]);
+    }
+    const isAuto = (p: { status: string; due_date: string; payment_date: string | null }) =>
+      p.status === 'pending' || (p.status === 'paid' && p.payment_date === p.due_date);
+    /** Parcelada importada sem edição: alinha os vencimentos à fatura que o banco informa. */
+    const realignParcel = async (row: (typeof parcels)[number], plan: CardPurchasePlan) => {
+      if (!plan.fromBank || row.notes !== IMPORT_NOTE) return;
+      const current = parcelInstallments.get(row.id) ?? [];
+      let moved = false;
+      for (const target of plan.installments) {
+        const inst = current.find((p) => p.installment_number === target.installment_number);
+        if (!inst || !isAuto(inst) || String(inst.due_date).slice(0, 10) === target.due_date) continue;
+        await db()
+          .update(expenseInstallments)
+          .set({ due_date: target.due_date, status: target.status, payment_date: target.payment_date, updated_at: new Date() })
+          .where(eq(expenseInstallments.id, inst.id));
+        inst.due_date = target.due_date;
+        moved = true;
+      }
+      if (moved) {
+        row.first_due = plan.installments[0]!.due_date;
+        summary.card_redated++;
+      }
+    };
     const claimed = new Set<string>();
+    const pending: CardPurchasePlan[] = [];
     const near = (a: string, b: string) => Math.abs(Date.parse(a) - Date.parse(b)) <= 31 * 86_400_000;
     const sameParcel = (r: (typeof parcels)[number], name: string, count: number, firstDue: string) =>
       r.name === name && r.count === count && !!r.first_due && near(r.first_due, firstDue);
-    let completed = true;
 
     for (const t of purchases) {
       const plan = planCardPurchase(t, card.id, card.closing_day, card.due_day);
       if (known.has(plan.externalId)) {
         const row = byKey.get(plan.externalId);
-        if (row) claimed.add(row.id);
+        if (row) {
+          claimed.add(row.id);
+          if (plan.installments.length > 1) await realignParcel(row, plan);
+        }
+        const single = plan.installments.length === 1 ? singles.get(plan.externalId) : undefined;
+        const target = plan.installments[0]!;
+        const autoState =
+          single &&
+          single.notes === IMPORT_NOTE &&
+          (single.status === 'pending' || (single.status === 'paid' && single.payment_date === single.due_date));
+        if (single && autoState && plan.fromBank && String(single.due_date).slice(0, 10) !== target.due_date) {
+          await db()
+            .update(expenseInstallments)
+            .set({ due_date: target.due_date, status: target.status, payment_date: target.payment_date, updated_at: new Date() })
+            .where(eq(expenseInstallments.id, single.installment_id));
+          summary.card_redated++;
+        }
         continue;
       }
       if (plan.installments.length > 1) {
@@ -524,44 +598,52 @@ async function syncCardAccount(
           await db().update(expenses).set({ external_id: plan.externalId, updated_at: new Date() }).where(eq(expenses.id, legacy.id));
           claimed.add(legacy.id);
           known.add(plan.externalId);
+          legacy.external_id = plan.externalId;
           byKey.set(plan.externalId, legacy);
+          await realignParcel(legacy, plan);
           continue;
         }
       }
-      if (outOfTime(summary)) {
-        completed = false;
-        break;
-      }
       known.add(plan.externalId);
-      const inserted = await db().transaction(async (tx) => {
-        const [e] = await tx
+      pending.push(plan);
+    }
+
+    // Compras novas: gravadas em lote (uma compra por vez estourava o tempo da sincronização).
+    for (let i = 0; i < pending.length; i += 200) {
+      const chunk = pending.slice(i, i + 200);
+      const plans = new Map(chunk.map((p) => [p.externalId, p]));
+      await db().transaction(async (tx) => {
+        const rows = await tx
           .insert(expenses)
-          .values({
-            user_id: userId,
-            category_id: learned.get(descriptionKey(plan.name) ?? '') ?? categoryId,
-            credit_card_id: card.id,
-            holder_id: card.holder_id,
-            name: plan.name.slice(0, 140),
-            type: plan.installments.length > 1 ? 'installment' : 'one_time',
-            total_amount: money(plan.total),
-            installment_count: plan.installments.length,
-            notes: IMPORT_NOTE,
-            external_id: plan.externalId,
-          })
-          .onConflictDoNothing()
-          .returning();
-        if (!e) return false; // compra (ou outra parcela da mesma compra) já importada
-        await tx.insert(expenseInstallments).values(plan.installments.map((i) => ({ expense_id: e.id, ...i })));
-        return e;
+          .values(
+            chunk.map((plan) => ({
+              user_id: userId,
+              category_id: learned.get(descriptionKey(plan.name) ?? '') ?? categoryId,
+              credit_card_id: card.id,
+              holder_id: card.holder_id,
+              name: plan.name.slice(0, 140),
+              type: plan.installments.length > 1 ? ('installment' as const) : ('one_time' as const),
+              total_amount: money(plan.total),
+              installment_count: plan.installments.length,
+              notes: IMPORT_NOTE,
+              external_id: plan.externalId,
+            })),
+          )
+          .onConflictDoNothing() // compra (ou outra parcela da mesma compra) já importada
+          .returning({ id: expenses.id, external_id: expenses.external_id });
+        const installments = rows.flatMap((r) =>
+          (plans.get(r.external_id!)?.installments ?? []).map((inst) => ({ expense_id: r.id, ...inst })),
+        );
+        for (let j = 0; j < installments.length; j += 500) {
+          await tx.insert(expenseInstallments).values(installments.slice(j, j + 500));
+        }
+        for (const r of rows) claimed.add(r.id);
+        summary.card_expenses += rows.length;
       });
-      if (inserted) {
-        summary.card_expenses++;
-        claimed.add(inserted.id);
-      }
     }
 
     // Cópias da mesma compra parcelada (criadas pela chave antiga), sem edição do usuário: saem.
-    if (completed) {
+    {
       const claimedRows = parcels.filter((r) => claimed.has(r.id));
       const copies = parcels.filter(
         (r) =>
@@ -573,6 +655,19 @@ async function syncCardAccount(
       if (copies.length) {
         await db().delete(expenses).where(inArray(expenses.id, copies.map((r) => r.id)));
         summary.card_duplicates_removed += copies.length;
+      }
+      // Cópia que a pessoa editou (categoria ou observação) e a reconhecida sem edição: fica a editada.
+      const untouched = (r: (typeof parcels)[number]) => r.category_id === categoryId && r.notes === IMPORT_NOTE;
+      for (const edited of parcels.filter((r) => !claimed.has(r.id) && !copies.includes(r) && !untouched(r))) {
+        const twin = claimedRows.find((c) => untouched(c) && sameParcel(c, edited.name, edited.count, edited.first_due));
+        if (!twin) continue;
+        await db().transaction(async (tx) => {
+          await tx.delete(expenses).where(eq(expenses.id, twin.id));
+          await tx.update(expenses).set({ external_id: twin.external_id, updated_at: new Date() }).where(eq(expenses.id, edited.id));
+        });
+        claimedRows.splice(claimedRows.indexOf(twin), 1);
+        claimed.add(edited.id);
+        summary.card_duplicates_removed++;
       }
       await applyCardRefunds(card.id, card.closing_day, card.due_day, cardTxs, summary);
     }
@@ -606,6 +701,8 @@ export function purchaseBaseName(description: string): string {
 
 export interface CardPurchasePlan {
   externalId: string;
+  /** Vencimentos vindos do mês de fatura informado pelo banco (não calculados pelo fechamento). */
+  fromBank: boolean;
   name: string;
   total: number;
   installments: {
@@ -712,6 +809,7 @@ export function planCardPurchase(
     const due = billDue ?? invoiceDueDate(posted, closingDay, dueDay);
     return {
       externalId: t.id,
+      fromBank: !!billDue,
       name: t.description || 'Compra no cartão',
       total: t.amount,
       installments: [{ installment_number: 1, amount: money(t.amount), due_date: due, ...settle(due) }],
@@ -740,6 +838,7 @@ export function planCardPurchase(
   });
   return {
     externalId: `parc:${sha256(key).slice(0, 59)}`,
+    fromBank: !!billDue,
     name: `${name} (${total}x)`,
     total: Math.round(t.amount * 100 * total) / 100,
     installments,

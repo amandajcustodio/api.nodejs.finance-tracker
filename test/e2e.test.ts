@@ -673,6 +673,65 @@ describe('API', () => {
         assert.ok(inst.every((i) => i.status === 'canceled'));
       }
       assert.equal((await a.post('/integrations/pluggy/sync')).body.card_refunds, 0, 'o mesmo estorno não cancela outra compra');
+      {
+        // Compra à vista importada pela regra antiga (dia de fechamento) numa fatura já paga:
+        // passa para a fatura que o banco informa e volta a ficar pendente.
+        const forecast = (() => {
+          const [y, m] = firstDueDate.split('-').map(Number);
+          const idx = y * 12 + (m - 1) + 3;
+          return `${Math.floor(idx / 12)}-${String((idx % 12) + 1).padStart(2, '0')}`;
+        })();
+        await testDb.update(schema.creditCards).set({ due_day: 10 }).where(eq(schema.creditCards.pluggy_account_id, 'acc-card'));
+        cardTx.push({ id: 'tx-c6', accountId: 'acc-card', description: 'Sorveteria', date: daysAfterFirstDue(5), amount: 42, type: 'DEBIT', status: 'POSTED', creditCardMetadata: { billForecastDate: forecast } });
+        await a.post('/integrations/pluggy/sync');
+        const [p] = await testDb.select().from(schema.expenses).where(eq(schema.expenses.name, 'Sorveteria'));
+        await testDb
+          .update(schema.expenseInstallments)
+          .set({ due_date: '2020-01-10', status: 'paid', payment_date: '2020-01-10' })
+          .where(eq(schema.expenseInstallments.expense_id, p!.id));
+        const s3 = await a.post('/integrations/pluggy/sync');
+        assert.equal(s3.body.card_redated, 1);
+        const [inst] = await testDb.select().from(schema.expenseInstallments).where(eq(schema.expenseInstallments.expense_id, p!.id));
+        assert.equal(String(inst!.due_date).slice(0, 7), forecast);
+        assert.equal(inst!.status, 'pending');
+        assert.equal(inst!.payment_date, null);
+        assert.equal((await a.post('/integrations/pluggy/sync')).body.card_redated, 0, 'só uma vez');
+
+        // Parcelada importada sem edição com os vencimentos um mês antes: volta ao plano do banco.
+        cardTx.push({
+          id: 'tx-c7', accountId: 'acc-card', description: 'CURSO 1/3', date: daysAfterFirstDue(5), amount: 90, type: 'DEBIT', status: 'POSTED',
+          creditCardMetadata: { installmentNumber: 1, totalInstallments: 3, purchaseDate: daysAfterFirstDue(5), billForecastDate: forecast },
+        });
+        await a.post('/integrations/pluggy/sync');
+        const [loja] = await testDb.select().from(schema.expenses).where(eq(schema.expenses.name, 'CURSO (3x)'));
+        const before = await testDb.select().from(schema.expenseInstallments).where(eq(schema.expenseInstallments.expense_id, loja!.id));
+        for (const i of before) {
+          const [y, m, d] = String(i.due_date).split('-').map(Number);
+          const prev = new Date(Date.UTC(y, m - 2, d)).toISOString().slice(0, 10);
+          await testDb.update(schema.expenseInstallments).set({ due_date: prev, status: 'paid', payment_date: prev }).where(eq(schema.expenseInstallments.id, i.id));
+        }
+        const s4 = await a.post('/integrations/pluggy/sync');
+        assert.equal(s4.body.card_redated, 1);
+        const after = await testDb.select().from(schema.expenseInstallments).where(eq(schema.expenseInstallments.expense_id, loja!.id));
+        const dates = (rows: typeof after) => rows.map((i) => `${i.installment_number}:${String(i.due_date).slice(0, 10)}`).sort().join(',');
+        assert.equal(dates(after), dates(before));
+        assert.deepEqual(after.map((i) => i.status).sort(), before.map((i) => i.status).sort());
+
+        // Cópia antiga que a pessoa editou: fica a editada (com a chave nova) e sai a sem edição.
+        const { id: _id, created_at: _c, updated_at: _u, ...rest } = loja!;
+        void _id; void _c; void _u;
+        const [edited] = await testDb.insert(schema.expenses).values({ ...rest, external_id: 'parc:legacy-edited', notes: 'Compressor' }).returning();
+        await testDb.insert(schema.expenseInstallments).values(
+          after.map(({ id: _i, created_at: _ci, updated_at: _ui, expense_id: _e, ...i }) => { void _i; void _ci; void _ui; void _e; return { ...i, expense_id: edited!.id }; }),
+        );
+        const s5 = await a.post('/integrations/pluggy/sync');
+        assert.equal(s5.body.card_duplicates_removed, 1);
+        const cursos = await testDb.select().from(schema.expenses).where(eq(schema.expenses.name, 'CURSO (3x)'));
+        assert.equal(cursos.length, 1);
+        assert.equal(cursos[0]!.id, edited!.id);
+        assert.equal(cursos[0]!.external_id, loja!.external_id);
+        assert.equal((await a.post('/integrations/pluggy/sync')).body.card_duplicates_removed, 0);
+      }
       assert.equal((await testDb.select().from(schema.expenses).where(eq(schema.expenses.name, 'LOJA X (10x)'))).length, 1);
       assert.equal(s1.body.investments, 2, 'importa a aplicação do banco e o grupo de caixinhas');
       assert.equal(s2.body.investments, 0, 'não duplica aplicação');
