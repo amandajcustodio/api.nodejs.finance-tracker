@@ -283,6 +283,42 @@ describe('API', () => {
     assert.equal(rec.body.bank_transactions[0].type, 'income');
   });
 
+  it('despesa fixa com data final: gera até a data e permite encurtar ou estender', async () => {
+    const bad = await a.post('/expenses', {
+      name: 'Academia', category_id: expenseCategory, type: 'fixed', total_amount: 120, credit_card_id: null,
+      first_due_date: '2027-01-10', end_date: '2026-12-01', installment_count: 1, frequency: 'monthly', notes: null,
+    });
+    assert.equal(bad.status, 400);
+    const r = await a.post('/expenses', {
+      name: 'Academia', category_id: expenseCategory, type: 'fixed', total_amount: 120, credit_card_id: null,
+      first_due_date: '2027-01-10', end_date: '2027-06-30', installment_count: 1, frequency: 'monthly', notes: null,
+    });
+    assert.equal(r.status, 201);
+    assert.equal(r.body.installments.length, 6);
+    assert.equal(r.body.expense.installment_count, 6);
+    assert.equal(r.body.installments.at(-1).due_date, '2027-06-10');
+    const id = r.body.expense.id;
+    await a.post(`/expenses/installments/${r.body.installments[0].id}/pay`, { payment_date: '2027-01-10', bank_id: bankId });
+
+    const shorter = await a.put(`/expenses/${id}/end-date`, { end_date: '2027-03-15' });
+    assert.equal(shorter.status, 200);
+    assert.equal(shorter.body.removed_expense_installment_ids.length, 3);
+    assert.equal(shorter.body.expenses[0].installment_count, 3);
+
+    const longer = await a.put(`/expenses/${id}/end-date`, { end_date: '2027-05-10' });
+    assert.deepEqual(longer.body.expense_installments.map((p: { installment_number: number; due_date: string }) => [p.installment_number, p.due_date]), [[4, '2027-04-10'], [5, '2027-05-10']]);
+    assert.equal(longer.body.expenses[0].installment_count, 5);
+
+    // A paga nunca some: data final antes do primeiro vencimento é recusada.
+    assert.equal((await a.put(`/expenses/${id}/end-date`, { end_date: '2026-12-31' })).status, 400);
+    assert.equal((await b.put(`/expenses/${id}/end-date`, { end_date: '2027-05-10' })).status, 404);
+    const all = (await a.get('/expenses/installments')).body.filter((p: { expense_id: string }) => p.expense_id === id);
+    assert.equal(all.length, 5);
+    assert.equal(all.filter((p: { status: string }) => p.status === 'paid').length, 1);
+    // Reverte o pagamento para não afetar o saldo esperado nos próximos testes.
+    await a.post(`/expenses/installments/${r.body.installments[0].id}/reverse`);
+  });
+
   it('bootstrap devolve todos os dados do usuário no formato do frontend', async () => {
     const r = await a.get('/bootstrap');
     assert.equal(r.status, 200);
