@@ -94,6 +94,7 @@ export const toIncome = (i: Row<typeof s.incomes>) => ({
   frequency: i.frequency,
   notes: i.notes,
   active: i.active,
+  imported: i.external_id !== null,
 });
 
 export const toExpenseInstallment = (p: Row<typeof s.expenseInstallments>) => ({
