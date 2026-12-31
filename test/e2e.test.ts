@@ -769,6 +769,7 @@ describe('API', () => {
       const salaries = () => a.get('/bootstrap').then((r) => r.body.incomes.filter((i: { name: string }) => i.name.startsWith('CREDITO DE SALARIO')));
       const [sal1, sal2] = await salaries();
       assert.ok(sal1 && sal2);
+      assert.ok(sal1.imported && sal2.imported, 'o app precisa saber que veio do banco (previsão do salário)');
       assert.equal(sal1.category_id, sal2.category_id, 'os dois entram em Importado');
       const edit = await a.patch(`/incomes/${sal1.id}`, { category_id: incomeCategory });
       assert.equal(edit.status, 200);
