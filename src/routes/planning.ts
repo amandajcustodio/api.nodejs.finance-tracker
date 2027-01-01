@@ -25,6 +25,12 @@ async function assertUniqueHolder(userId: string, holderName: string, ignoreId?:
   if (rows.some((r) => r.id !== ignoreId)) throw conflict('Já existe uma pessoa com este nome.');
 }
 
+const holderFields = {
+  name: name(60),
+  monthly_salary: amount.nullable(),
+  receives_13th: z.boolean(),
+};
+
 export const holderRoutes = new Hono<AppEnv>()
   .get('/', async (c) => {
     const rows = await db().select().from(holders).where(eq(holders.user_id, c.get('userId'))).orderBy(asc(holders.name));
@@ -32,20 +38,37 @@ export const holderRoutes = new Hono<AppEnv>()
   })
   .post('/', async (c) => {
     const userId = c.get('userId');
-    const input = await body(c, z.strictObject({ name: name(60) }));
+    const input = await body(
+      c,
+      z.strictObject({ ...holderFields, monthly_salary: holderFields.monthly_salary.default(null), receives_13th: holderFields.receives_13th.default(true) }),
+    );
     await assertUniqueHolder(userId, input.name);
-    const [row] = await db().insert(holders).values({ user_id: userId, name: input.name }).returning();
+    const [row] = await db()
+      .insert(holders)
+      .values({
+        user_id: userId,
+        name: input.name,
+        monthly_salary: input.monthly_salary === null ? null : money(input.monthly_salary),
+        receives_13th: input.receives_13th,
+      })
+      .returning();
     return c.json(toHolder(row), 201);
   })
   .patch('/:id', async (c) => {
     const userId = c.get('userId');
     const id = uuid.parse(c.req.param('id'));
-    const input = await body(c, z.strictObject({ name: name(60) }));
+    const input = await body(c, z.strictObject(holderFields).partial());
     await ownedHolder(db(), userId, id);
-    await assertUniqueHolder(userId, input.name, id);
+    if (input.name !== undefined) await assertUniqueHolder(userId, input.name, id);
     const [row] = await db()
       .update(holders)
-      .set({ name: input.name, updated_at: new Date() })
+      .set({
+        name: input.name,
+        monthly_salary:
+          input.monthly_salary === undefined ? undefined : input.monthly_salary === null ? null : money(input.monthly_salary),
+        receives_13th: input.receives_13th,
+        updated_at: new Date(),
+      })
       .where(and(eq(holders.id, id), eq(holders.user_id, userId)))
       .returning();
     return c.json(toHolder(row));

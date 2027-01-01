@@ -495,6 +495,17 @@ describe('API', () => {
     husbandId = (await a.post('/holders', { name: 'Marido' })).body.id;
     assert.equal((await a.post('/holders', { name: 'marido' })).status, 409, 'nome repetido');
     assert.equal((await b.patch(`/holders/${husbandId}`, { name: 'X' })).status, 404, 'pessoa de outro usuário');
+    // Salário esperado e 13º: opcionais; só o que vem no PATCH muda.
+    assert.equal(amanda.body.monthly_salary, null);
+    assert.equal(amanda.body.receives_13th, true);
+    const sal = await a.patch(`/holders/${husbandId}`, { monthly_salary: 4000.5, receives_13th: false });
+    assert.equal(sal.status, 200);
+    assert.equal(sal.body.monthly_salary, 4000.5);
+    assert.equal(sal.body.receives_13th, false);
+    assert.equal(sal.body.name, 'Marido');
+    assert.equal((await a.patch(`/holders/${husbandId}`, { monthly_salary: -1 })).status, 400);
+    const noSalary = await a.patch(`/holders/${husbandId}`, { monthly_salary: null, receives_13th: true });
+    assert.equal(noSalary.body.monthly_salary, null);
 
     const bank = await a.patch(`/banks/${bankId}`, { holder_id: amanda.body.id });
     assert.equal(bank.body.holder_id, amanda.body.id);
