@@ -29,6 +29,13 @@
       "when": 1798571276860,
       "tag": "0003_holders_planning",
       "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1798813300318,
+      "tag": "0004_holder_salary",
+      "breakpoints": true
     }
   ]
 }

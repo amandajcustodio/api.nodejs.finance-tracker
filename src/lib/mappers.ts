@@ -216,6 +216,8 @@ export const toHolder = (h: Row<typeof s.holders>) => ({
   created_at: iso(h.created_at)!,
   updated_at: iso(h.updated_at)!,
   name: h.name,
+  monthly_salary: h.monthly_salary === null ? null : Number(h.monthly_salary),
+  receives_13th: h.receives_13th,
 });
 
 export const toEvent = (e: Row<typeof s.events>) => ({

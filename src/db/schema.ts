@@ -108,6 +108,10 @@ export const holders = pgTable(
       .notNull()
       .references(() => users.id, { onDelete: 'cascade' }),
     name: varchar('name', { length: 60 }).notNull(),
+    /** Salário mensal esperado (substitui a estimativa pelo histórico). Nulo = estimar. */
+    monthly_salary: money('monthly_salary'),
+    /** Recebe 13º: a previsão soma meio salário em novembro e em dezembro. */
+    receives_13th: boolean('receives_13th').notNull().default(true),
     ...timestamps,
   },
   (t) => [uniqueIndex('holders_name_uq').on(t.user_id, sql`lower(${t.name})`)],
